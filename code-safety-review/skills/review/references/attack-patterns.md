@@ -150,10 +150,11 @@ pager, external diff and textconv disabled, and with system/global config ignore
 | Rule | Severity | Looks for |
 |---|---|---|
 | `DEP-MALWARE-ADVISORY` | CRITICAL | OSV `MAL-*` record or npm audit malware advisory for the exact version. |
-| `DEP-TYPOSQUAT` | HIGH | Near-miss of a popular npm/PyPI name: edit distance 1 (or 2 for long names), separator tricks (`crossenv`), homoglyphs (`rn`→`m`, `0`→`o`), affixes (`-js`, `node-`, `-utilz`), lookalike scopes (`@typescript_eslint`). |
+| `DEP-TYPOSQUAT` | HIGH | Near-miss of a popular npm/PyPI/NuGet name: edit distance 1 (or 2 for long names), separator tricks (`crossenv`), homoglyphs (`rn`→`m`, `0`→`o`), affixes (`-js`, `node-`, `-utilz`), lookalike scopes (`@typescript_eslint`). For Maven, a groupId that imitates a popular one (`com.fasterxmI…`); Central only lets a namespace's owner publish under it. Also a NuGet id using a reserved prefix (`Microsoft.`, `System.`, `Azure.`…) from an unverified owner. |
 | `DEP-INSTALL-SCRIPT` | MEDIUM → CRITICAL | Locked package with `hasInstallScript`/`requiresBuild` not on `assets/install-script-allowlist.txt`. Raised to the worst severity found in its published tarball. |
 | `DEP-DEEP-RED-FLAGS` | HIGH | Two or more of: `age<30d`, `version-age<7d`, `versions<=3`, `install-script:*`, `deps>=20`, `maintainer-changed:*`, `tarball-has-binary`, `tarball-has-env`, `not-on-public-registry`, `scan:high`. |
 | `DEP-NONREGISTRY` | MEDIUM | Git/URL dependencies, including lockfile "versions" like `github:user/repo`. Never fetched (fetching an attacker URL reveals the review and can be served a clean decoy); review manually. A registry-shaped URL counts as a private registry only if the repo's own `.npmrc`/`.yarnrc` declares that host. |
+| `DEP-BUILD-HOOK` | MEDIUM → CRITICAL | Inspected NuGet package that ships `build/`/`buildTransitive/` `.targets`/`.props` or `tools/*.ps1`, or a Maven artifact with a Java agent manifest or exec plugin in its POM. These run during restore, build or IDE load. Raised to the worst severity found when the package contents are scanned. |
 | `DEP-PRIVATE` | INFO | Packages from a private registry: never looked up publicly (dependency-confusion safety). |
 
 NuGet and Maven packages are inventoried from project files, `Directory.Packages.props`,
