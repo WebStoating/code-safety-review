@@ -510,3 +510,5 @@ io.freefair.lombok:io.freefair.lombok.gradle.plugin
 com.google.protobuf:protobuf-gradle-plugin
 org.openapitools:openapi-generator-maven-plugin
 org.openapitools:openapi-generator-gradle-plugin
+com.squareup.okhttp:okhttp
+com.squareup.retrofit:retrofit

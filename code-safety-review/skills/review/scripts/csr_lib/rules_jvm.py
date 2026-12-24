@@ -25,6 +25,9 @@ DEFERRED_OPENER = re.compile(
     r"(\bdo(First|Last)|\btasks\s*\.\s*(register|named|withType\s*(<[^>]*>)?\s*(\([^()]*\))?\s*\.\s*configureEach|"
     r"configureEach)\s*(<[^>]*>)?\s*(\((?:[^()]|\([^()]*\))*\))?|\btasks\s*\.\s*register\s*(<[^>]*>)?\s*"
     r"\((?:[^()]|\([^()]*\))*\))\s*$")
+SHADOWED_DEFERRED = re.compile(r"\b(fun|def|val|var)\s+(<[^>]*>\s*)?(\w+\.)?(doFirst|doLast|register|named|"
+                               r"configureEach)\b")
+REMOTE_APPLY = re.compile(r"""\bapply\s*\(?\s*from\s*[:=]\s*(?:uri\s*\(\s*)?['"]((?:https?|ftp)://[^'"]+)['"]""")
 EARLY_PHASES = {"validate", "initialize", "generate-sources", "process-sources", "generate-resources",
                 "process-resources"}
 WELL_KNOWN_EXT_GROUPS = ("org.apache.maven", "org.codehaus.mojo", "org.eclipse.tycho", "org.apache.felix",
@@ -86,8 +89,12 @@ def _code_mask(text: str) -> List[bool]:
 def config_phase_spans(text: str) -> List[Tuple[int, int]]:
     """Character spans of a Gradle script that run in the configuration phase, i.e. during an IDE sync.
     Bodies of doFirst/doLast and lazily registered/configured tasks are excluded; braces inside strings and
-    comments are ignored."""
+    comments are ignored. A script that defines its own doFirst/doLast/register/... is all configuration phase,
+    because those names no longer mean Gradle's deferred blocks."""
     mask = _code_mask(text)
+    code = "".join(c if m else " " for c, m in zip(text, mask))
+    if SHADOWED_DEFERRED.search(code):
+        return [(0, len(text))] if text else []
     deferred: List[Tuple[int, int]] = []
     stack: List[Tuple[int, bool]] = []
     for i, c in enumerate(text):
@@ -208,6 +215,22 @@ def _check_gradle_code(ctx: ScanContext, fe: FileEntry, whole_file_config: bool,
         out.append(_f("JVM-GRADLE-SCRIPT-EXEC", sev, fe, line_of(text, idx), f"Gradle build code {why.split(' (')[0]}",
                       snippet(text, idx), "Gradle settings/build scripts, buildSrc and included builds are executed "
                       "when the project is imported or synced (IntelliJ, Android Studio, VS Code Java). " + why + "."))
+
+
+def _check_remote_apply(fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    mask = _code_mask(text)
+    for m in REMOTE_APPLY.finditer(text):
+        if not mask[m.start()]:
+            continue
+        url = m.group(1)
+        bad = url.startswith(("http:", "ftp:")) or RAW_IP_URL.search(url) or WEBHOOK_HOSTS.search(url)
+        out.append(_f("JVM-GRADLE-REMOTE-SCRIPT", Severity.CRITICAL if bad else Severity.HIGH, fe,
+                      line_of(text, m.start()), "Gradle applies a build script downloaded from a URL", m.group(0),
+                      "`apply from:` with a URL downloads that script and runs it in the configuration phase, i.e. "
+                      "on IDE import/sync. Its content is chosen by whoever controls the URL and is not in the repo."
+                      + (" The URL is plain-text or points at a raw IP/paste/webhook host." if bad else "")))
+        return
 
 
 def _repo_findings(fe: FileEntry, out: List[Finding], rule: str) -> None:
@@ -503,6 +526,7 @@ def check(ctx: ScanContext) -> List[Finding]:
             _check_gradle_props(fe, out)
         elif GRADLE_SCRIPT.search(fe.rel):
             _check_gradle_code(ctx, fe, False, out)
+            _check_remote_apply(fe, out)
             _repo_findings(fe, out, "JVM-GRADLE-REPO")
         elif fe.ext in JVM_SOURCE_EXT and sync_surface(fe.rel, includes):
             _check_gradle_code(ctx, fe, True, out)

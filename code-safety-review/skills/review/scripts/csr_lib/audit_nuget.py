@@ -15,7 +15,7 @@ REGISTRATION = "https://api.nuget.org/v3/registration5-gz-semver2/"
 FLATCONTAINER = "https://api.nuget.org/v3-flatcontainer/"
 SEARCH = "https://azuresearch-usnc.nuget.org/query"
 ALLOWED_HOSTS = {"api.nuget.org", "azuresearch-usnc.nuget.org"}
-RESERVED_PREFIXES = ("microsoft.", "system.", "azure.", "awssdk.", "google.cloud.", "nuget.", "xunit.")
+RESERVED_PREFIXES = ("microsoft.", "system.", "azure.", "awssdk.", "google.cloud.")
 NUGET_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}$")
 NUGET_VER = re.compile(r"^[0-9][0-9A-Za-z.+\-]{0,63}$")
 

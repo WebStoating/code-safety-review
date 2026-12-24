@@ -432,8 +432,20 @@ class NugetMavenAuditFlowTests(unittest.TestCase):
         self.write({"A/A.csproj": self.csproj([("Microsoft.Extensions.Fancy", "1.0.0")])})
         http = self.http(young=["Microsoft.Extensions.Fancy"])
         data = self.run_deps(http, max_deep=0)
-        f = [f for f in data["findings"] if "reserved prefix" in f["title"]]
+        f = [f for f in data["findings"] if f["rule_id"] == "DEP-DEEP-RED-FLAGS"]
         self.assertEqual(f[0]["severity"], "HIGH")
+        self.assertIn("unverified-reserved-prefix", f[0]["snippet"])
+
+    def test_old_unverified_reserved_prefix_not_high(self):
+        self.write({"A/A.csproj": self.csproj([("System.Linq.Dynamic.Core", "10.0.0")])})
+        http = self.http(old=["System.Linq.Dynamic.Core"])
+        data = self.run_deps(http, max_deep=0)
+        self.assertFalse([f for f in data["findings"] if f["severity"] in ("HIGH", "CRITICAL")])
+
+    def test_reserved_prefixes_match_spec(self):
+        from csr_lib import audit_nuget
+        self.assertEqual(audit_nuget.RESERVED_PREFIXES,
+                         ("microsoft.", "system.", "azure.", "awssdk.", "google.cloud."))
 
     def test_verified_reserved_prefix_drops_typosquat(self):
         self.write({"A/A.csproj": self.csproj([("Microsoft.Extensions.Optionz", "10.0.0")])})

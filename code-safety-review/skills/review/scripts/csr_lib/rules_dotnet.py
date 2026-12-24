@@ -64,7 +64,11 @@ def cs_combos(text: str) -> List[Tuple[Severity, str, int]]:
 
 def _local(fe: FileEntry, path: str, ctx: ScanContext) -> Optional[str]:
     """Repository-relative path of a file a project refers to, if it exists in the repo."""
-    if not path or "$(" in path or re.match(r"^[a-z]+://", path, re.I):
+    if not path or re.match(r"^[a-z]+://", path, re.I):
+        return None
+    # The usual idiom: paths relative to the importing file's or project's directory.
+    path = re.sub(r"\$\((MSBuildThisFileDirectory|MSBuildProjectDirectory)\)[\\/]?", "", path, flags=re.I)
+    if "$(" in path:
         return None
     p = path.replace("\\", "/")
     rel = posixpath.normpath(posixpath.join(posixpath.dirname(fe.rel), p))

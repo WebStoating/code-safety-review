@@ -193,7 +193,7 @@ EXEC_JVM = re.compile(
 NETWORK_JVM = re.compile(
     r"\bnew\s+URL\s*\(|\bURL\s*\(\s*['\"]|\bURI\s*\(\s*['\"]https?:[^)]*\)\s*\.toURL|\.openConnection\s*\(|"
     r"\.openStream\s*\(|\bHttpClient\.new\w*\s*\(|\bHttpRequest\.newBuilder\b|\bnew\s+Socket\s*\(|"
-    r"\bOkHttpClient\b|\.readText\s*\(\s*\)|['\"]https?://[^'\"]+['\"]\s*\.toURL\(\)\.text|\.toURL\(\)\.text\b",
+    r"\bOkHttpClient\b|\.toURL\(\)\s*\.readText\s*\(|['\"]https?://[^'\"]+['\"]\s*\.toURL\(\)\.text|\.toURL\(\)\.text\b",
 )
 DECODE_JVM = re.compile(r"\bBase64\.(getDecoder|getMimeDecoder|getUrlDecoder)\s*\(\s*\)|\bdecodeBase64\b|"
                         r"\bDatatypeConverter\.parse(Base64Binary|HexBinary)\b|\bGZIPInputStream\b|\bInflater\b")

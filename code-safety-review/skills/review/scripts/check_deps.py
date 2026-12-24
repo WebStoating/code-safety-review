@@ -206,12 +206,6 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
                                          "Bypasses registry malware takedowns; git deps can ship .npmrc/prepare "
                                          "payloads that run even with --ignore-scripts."))
         m = meta_by.get((p.ecosystem, p.name)) or {}
-        if "unverified-reserved-prefix" in (m.get("red_flags") or []):
-            findings.append(_finding("DEP-TYPOSQUAT", Severity.HIGH, p,
-                                     f"{p.name} claims reserved prefix {p.name.split('.')[0]}. without verification",
-                                     f"{p.name}@{p.version or '*'} (NuGet)",
-                                     "Prefixes like Microsoft./System./Azure. are reserved for verified owners on "
-                                     "nuget.org. This package is not from a verified owner."))
         if d and p.ecosystem in AUDITORS:
             hooks = [f for f in d.get("red_flags", []) if f in BUILD_HOOK_FLAGS]
             if hooks:
@@ -222,10 +216,12 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
                                          "build and IDE load; Java agents and Maven exec plugins run code during the "
                                          "build. " + (f"Its package has {Severity(worst).name} scan findings."
                                                       if worst >= Severity.HIGH else "Review what they do.")))
-        rep = [f for f in (d or {}).get("red_flags", []) if p.ecosystem not in AUDITORS or f in REPUTATION_FLAGS]
-        if d and len(rep) >= 2:
+        # NuGet/Maven: reputation flags count even when the package was not downloaded (max-deep, offline host).
+        src = d if d else (m if p.ecosystem in AUDITORS else None)
+        rep = [f for f in (src or {}).get("red_flags", []) if p.ecosystem not in AUDITORS or f in REPUTATION_FLAGS]
+        if src and len(rep) >= 2:
             findings.append(_finding("DEP-DEEP-RED-FLAGS", Severity.HIGH, p,
-                                     f"{p.name}@{d.get('version')} has {len(rep)} registry red flags",
+                                     f"{p.name}@{p.version} has {len(rep)} registry red flags",
                                      ", ".join(rep)[:300],
                                      "Young/obscure package, install scripts, maintainer change or suspicious "
                                      "tarball contents. Review the deep-audit section."))
