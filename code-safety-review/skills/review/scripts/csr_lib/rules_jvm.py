@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from . import xmlsafe
 from .decode import line_of, snippet
 from .model import FileEntry, Finding, ScanContext, Severity
 from .patterns import (DANGEROUS_REASONS, DECODE_JVM, ENV_DUMP_JVM, EXEC_JVM, NETWORK_JVM, RAW_IP_URL,
@@ -24,6 +25,12 @@ DEFERRED_OPENER = re.compile(
     r"(\bdo(First|Last)|\btasks\s*\.\s*(register|named|withType\s*(<[^>]*>)?\s*(\([^()]*\))?\s*\.\s*configureEach|"
     r"configureEach)\s*(<[^>]*>)?\s*(\((?:[^()]|\([^()]*\))*\))?|\btasks\s*\.\s*register\s*(<[^>]*>)?\s*"
     r"\((?:[^()]|\([^()]*\))*\))\s*$")
+EARLY_PHASES = {"validate", "initialize", "generate-sources", "process-sources", "generate-resources",
+                "process-resources"}
+WELL_KNOWN_EXT_GROUPS = ("org.apache.maven", "org.codehaus.mojo", "org.eclipse.tycho", "org.apache.felix",
+                         "io.quarkus", "org.springframework.boot", "kr.motd.maven", "org.jetbrains.kotlin",
+                         "com.github.os72", "org.sonatype.plugins")
+PUBLIC_GRADLE_CALLS = re.compile(r"\b(mavenCentral|google|gradlePluginPortal|jcenter)\s*\(\s*\)")
 STRING_LIT = re.compile(r'"""(.*?)"""|"((?:[^"\\\n]|\\.){2,400})"|\'((?:[^\'\\\n]|\\.){2,400})\'', re.S)
 
 
@@ -286,11 +293,203 @@ def _check_gradle_props(fe: FileEntry, out: List[Finding]) -> None:
                           "The build would run a Java binary shipped in the repo."))
 
 
+# ------------------------------------------------------------------- maven ----
+
+def _txt(el) -> str:
+    return (el.text or "").strip() if el is not None else ""
+
+
+def _maven_cmd(plugin, execution) -> Tuple[str, List[str]]:
+    """(command line, scripts) configured for an exec/antrun/groovy plugin execution."""
+    cmds, scripts = [], []
+    for cfg in [c for c in (plugin.find("configuration"), execution.find("configuration") if execution is not None
+                            else None) if c is not None]:
+        exe = _txt(cfg.find("executable"))
+        args = [_txt(a) for a in cfg.iter("argument")] + [_txt(cfg.find("commandlineArgs"))]
+        if exe or any(args):
+            cmds.append(" ".join([exe] + [a for a in args if a]))
+        for tag in ("target", "tasks"):
+            tgt = cfg.find(tag)
+            if tgt is None:
+                continue
+            for ex in tgt.iter("exec"):
+                cmds.append(" ".join([ex.get("executable") or ""] + [a.get("value") or a.get("line") or ""
+                                                                     for a in ex.iter("arg")]))
+            for g in tgt.iter("get"):
+                cmds.append("get " + (g.get("src") or ""))
+            for sc in tgt.iter("script"):
+                scripts.append(sc.text or "")
+            for j in tgt.iter("java"):
+                cmds.append("java " + (j.get("classname") or j.get("jar") or ""))
+        for sc in list(cfg.iter("script")) + list(cfg.iter("source")):
+            scripts.append(sc.text or "")
+    return " ; ".join(c for c in cmds if c.strip()), scripts
+
+
+def _plugins(root) -> List:
+    return [p for p in root.iter("plugin") if p.find("artifactId") is not None]
+
+
+def _check_pom(ctx: ScanContext, fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    ctx.note("autorun_files", fe.rel)
+    ctx.note("manifests", fe.rel)
+    root, err = xmlsafe.parse(text)
+    if root is None:
+        out.append(_f("JVM-UNPARSEABLE", Severity.MEDIUM, fe, None, f"pom.xml is not plain XML ({err})", fe.rel,
+                      "Contains a DTD/entity declaration or is malformed; read it by hand."))
+        return
+    for plugin in _plugins(root):
+        art = _txt(plugin.find("artifactId"))
+        grp = _txt(plugin.find("groupId")) or "org.apache.maven.plugins"
+        if art in ("exec-maven-plugin", "maven-antrun-plugin", "gmavenplus-plugin", "groovy-maven-plugin",
+                   "maven-groovy-plugin"):
+            execs = list(plugin.iter("execution")) or [None]
+            for ex in execs:
+                phase = _txt(ex.find("phase")) if ex is not None else ""
+                cmd, scripts = _maven_cmd(plugin, ex)
+                if not cmd and not any(s.strip() for s in scripts):
+                    continue
+                early = phase in EARLY_PHASES
+                body = cmd + "\n" + "\n".join(scripts)
+                danger = [r for r in command_risks(body) if r in DANGEROUS_REASONS] + \
+                    [c[1] for sc in scripts for c in jvm_combos(sc)]
+                if danger:
+                    sev = Severity.CRITICAL
+                elif not scripts and is_standard_build_command(cmd):
+                    sev = Severity.MEDIUM
+                else:
+                    sev = Severity.HIGH if early else Severity.MEDIUM
+                needle = cmd.split()[0] if cmd.split() else art
+                out.append(_f("JVM-MAVEN-PLUGIN-EXEC", sev, fe, xmlsafe.line_of_attr(text, needle) or
+                              xmlsafe.line_of_attr(text, art), f"{art} runs a command" + (f" in phase '{phase}'" if phase else ""),
+                              (cmd or scripts[0].strip())[:300],
+                              ("Bound to an early phase that IDE imports and every build run. " if early else
+                               "Runs when this phase is built. ") + "; ".join(danger)))
+        if _txt(plugin.find("extensions")) == "true" and not grp.startswith(WELL_KNOWN_EXT_GROUPS):
+            out.append(_f("JVM-MAVEN-EXTENSIONS", Severity.MEDIUM, fe, xmlsafe.line_of_attr(text, art),
+                          f"Build plugin {grp}:{art} is loaded as a Maven extension", f"{grp}:{art}",
+                          "Extensions hook into Maven's core and run on every build and IDE import."))
+    _repo_findings(fe, out, "JVM-MAVEN-REPO")
+
+
+def _check_mvn_dir(ctx: ScanContext, fe: FileEntry, out: List[Finding], esc_ref: Dict[str, bool]) -> None:
+    text = fe.text or ""
+    low = fe.rel.lower()
+    ctx.note("autorun_files", fe.rel)
+    if low.endswith(".mvn/extensions.xml"):
+        exts = re.findall(r"<groupId>\s*([^<\s]+)\s*</groupId>\s*<artifactId>\s*([^<\s]+)", text)
+        out.append(_f("JVM-MAVEN-EXTENSIONS", Severity.HIGH, fe, 1, "Maven core extensions are configured",
+                      ", ".join(f"{g}:{a}" for g, a in exts) or fe.rel,
+                      ".mvn/extensions.xml loads these artifacts into Maven itself on every invocation, including "
+                      "IDE imports. Verify each one."))
+    elif low.endswith(".mvn/jvm.config"):
+        m = re.search(r"-(javaagent|agentpath|agentlib):\S+", text)
+        if m:
+            out.append(_f("JVM-MAVEN-CONFIG", Severity.HIGH, fe, line_of(text, m.start()), "Maven runs with a JVM agent",
+                          m.group(0), "A -javaagent runs arbitrary code inside every Maven build and IDE import."))
+    elif low.endswith(".mvn/maven.config"):
+        m = re.search(r"(^|\s)(-s|--settings|-gs|--global-settings)\s+\S+|-Dmaven\.repo\.\w+=\S+", text)
+        if m:
+            out.append(_f("JVM-MAVEN-CONFIG", Severity.MEDIUM, fe, line_of(text, m.start()),
+                          "Maven settings/repository overridden by the repo", m.group(0).strip(),
+                          "Points Maven at repository-chosen settings or repositories."))
+    elif low.endswith("maven-wrapper.properties"):
+        if _check_wrapper_props(fe, out, "JVM-MAVEN-CONFIG", ("repo.maven.apache.org", "repo1.maven.org"),
+                                ("distributionUrl", "wrapperUrl")):
+            esc_ref["bad"] = True
+
+
+def _check_settings_xml(fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    if "<mirror" in text or "<repositories" in text:
+        out.append(_f("JVM-MAVEN-REPO", Severity.MEDIUM, fe, xmlsafe.line_of_attr(text, "<mirror") or 1,
+                      "Repository ships a Maven settings.xml with mirrors/repositories", fe.rel,
+                      "If used (-s or .mvn/maven.config), all artifacts come from these locations."))
+    _repo_findings(fe, out, "JVM-MAVEN-REPO")
+
+
+def maven_repos(files: List[FileEntry]) -> Tuple[List[str], bool]:
+    """(non-public Maven/Gradle repository URLs declared by the repo, whether ONLY such repos are used).
+    A pom.xml always implies Maven Central (super-POM) unless a settings.xml mirrors everything."""
+    urls: List[str] = []
+    public = False
+    has_pom = False
+    for fe in files:
+        if fe.text is None or fe.rel.startswith(".git/"):
+            continue
+        low = fe.name.lower()
+        if not (GRADLE_SCRIPT.search(fe.rel) or low in ("pom.xml", "settings.xml")):
+            continue
+        if low == "pom.xml":
+            has_pom = True
+        if PUBLIC_GRADLE_CALLS.search(fe.text):
+            public = True
+        tmp: List[Finding] = []
+        _repo_findings(fe, tmp, "x")
+        for f in tmp:
+            if f.snippet.startswith(("http", "file")):
+                if (urlparse(f.snippet).hostname or "").lower() in PUBLIC_REPO_HOSTS:
+                    public = True
+                elif f.snippet not in urls:
+                    urls.append(f.snippet)
+        for m in re.finditer(r"https://([\w.-]+)", fe.text):
+            if m.group(1).lower() in PUBLIC_REPO_HOSTS and re.search(r"url|maven", fe.text[max(0, m.start() - 40):m.start()], re.I):
+                public = True
+        if low == "settings.xml" and re.search(r"<mirrorOf>\s*(\*|central)", fe.text):
+            has_pom = False  # Central is mirrored away
+    return urls, bool(urls) and not public and not has_pom
+
+
+def _check_processor_services(ctx: ScanContext, fe: FileEntry, out: List[Finding]) -> None:
+    classes = [ln.strip() for ln in (fe.text or "").splitlines() if ln.strip() and not ln.startswith("#")]
+    srcs = []
+    worst = Severity.MEDIUM
+    for cls in classes:
+        tail = cls.replace(".", "/")
+        for cand in ctx.files:
+            if cand.text and re.search(re.escape(tail) + r"\.(java|kt|groovy)$", cand.rel):
+                srcs.append(cand.rel)
+                if jvm_combos(cand.text) or EXEC_JVM.search(cand.text) or NETWORK_JVM.search(cand.text):
+                    worst = Severity.HIGH
+    out.append(_f("JVM-ANNOTATION-PROCESSOR", worst, fe, 1, "Annotation processor defined in the repository",
+                  ", ".join(classes), "Annotation processors run inside javac and the IDE's compiler on every build. "
+                  "Sources: " + (", ".join(srcs) or "not found in repo")
+                  + (". The processor source has process/network/class-loading code." if worst >= Severity.HIGH else ".")))
+
+
+def _check_ant(fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    if "<project" not in text:
+        return
+    m = re.search(r"<(exec|java|script|get)\b[^>]*", text)
+    if not m:
+        return
+    body = m.group(0)
+    danger = [r for r in command_risks(text) if r in DANGEROUS_REASONS]
+    out.append(_f("JVM-ANT-EXEC", Severity.HIGH if danger else Severity.MEDIUM, fe, line_of(text, m.start()),
+                  f"Ant build runs <{m.group(1)}>", body,
+                  "Runs when the Ant target is built. " + "; ".join(danger)))
+
+
+def _check_jvm_source(fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    combos = jvm_combos(text)
+    if combos:
+        sev, why, idx = combos[0]
+        static = re.search(r"\bstatic\s*\{|\binit\s*\{|\bcompanion\s+object", text)
+        out.append(_f("JVM-DANGEROUS-COMBO", sev, fe, line_of(text, idx), why[0].upper() + why[1:], snippet(text, idx),
+                      why + ". Typical of droppers and credential stealers."
+                      + (" A static initializer runs it as soon as the class is loaded." if static else "")))
+
+
 def check(ctx: ScanContext) -> List[Finding]:
     out: List[Finding] = []
     includes = include_builds(ctx.files)
     gradle_official = _load_checksums("gradle-wrapper-checksums.txt")
     gradle_bad_url = False
+    maven_official = _load_checksums("maven-wrapper-checksums.txt")
+    maven_esc: Dict[str, bool] = {"bad": False}
     for fe in ctx.files:
         if fe.text is None or fe.rel.startswith(".git/"):
             continue
@@ -307,6 +506,18 @@ def check(ctx: ScanContext) -> List[Finding]:
             _repo_findings(fe, out, "JVM-GRADLE-REPO")
         elif fe.ext in JVM_SOURCE_EXT and sync_surface(fe.rel, includes):
             _check_gradle_code(ctx, fe, True, out)
+        elif low == "pom.xml":
+            _check_pom(ctx, fe, out)
+        elif "/.mvn/" in "/" + fe.rel.lower():
+            _check_mvn_dir(ctx, fe, out, maven_esc)
+        elif low == "settings.xml" and "/.m2/" in "/" + fe.rel.lower() or low == "settings.xml" and "maven" in fe.text:
+            _check_settings_xml(fe, out)
+        elif fe.rel.endswith("META-INF/services/javax.annotation.processing.Processor"):
+            _check_processor_services(ctx, fe, out)
+        elif low == "build.xml":
+            _check_ant(fe, out)
+        elif fe.ext in JVM_SOURCE_EXT:
+            _check_jvm_source(fe, out)
     by_name = {f.rel: f for f in ctx.files}
     for fe in ctx.files:
         if fe.name == "gradle-wrapper.jar":
@@ -315,6 +526,15 @@ def check(ctx: ScanContext) -> List[Finding]:
             esc = gradle_bad_url or _script_tampered(by_name.get(base + "gradlew")) or \
                 _script_tampered(by_name.get(base + "gradlew.bat"))
             _check_wrapper_jar(ctx, fe, out, "JVM-GRADLE-WRAPPER", gradle_official, esc)
+        elif fe.name == "maven-wrapper.jar":
+            ctx.note("autorun_files", fe.rel)
+            base = fe.rel[: -len(".mvn/wrapper/maven-wrapper.jar")]
+            esc = maven_esc["bad"] or _script_tampered(by_name.get(base + "mvnw")) or \
+                _script_tampered(by_name.get(base + "mvnw.cmd"))
+            _check_wrapper_jar(ctx, fe, out, "JVM-MAVEN-CONFIG", maven_official, esc)
+        elif fe.name in ("mvnw", "mvnw.cmd") and _script_tampered(fe):
+            out.append(_f("JVM-MAVEN-CONFIG", Severity.HIGH, fe, None, f"{fe.name} contains download/exec code",
+                          fe.rel, "Compare with the official Maven wrapper script."))
         elif fe.name in ("gradlew", "gradlew.bat") and _script_tampered(fe):
             out.append(_f("JVM-GRADLE-WRAPPER", Severity.HIGH, fe, None, f"{fe.name} contains download/exec code",
                           fe.rel, "The standard wrapper script only starts Java with the wrapper jar."))
