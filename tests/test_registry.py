@@ -268,6 +268,62 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(data["tool"], "code-safety-review/check-deps")
             self.assertTrue(any(p["name"] == "requests" for p in data["packages"]))
 
+class NugetMavenOsvTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.scratch = Path(self.tmp.name) / "scratch"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, files):
+        for rel, content in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+
+    def run_deps(self, http):
+        return check_deps.run(self.root, self.scratch, offline=False, max_deep=0, max_bytes=5_000_000,
+                              runner=FakeRunner(npm=False), http=http)
+
+    def test_osv_queries_nuget_and_maven(self):
+        self.write({
+            "App/packages.lock.json": '{"version": 1, "dependencies": {"net8.0": {"Newtonsoft.Json": '
+                                      '{"type": "Direct", "resolved": "12.0.1"}}}}',
+            "gradle.lockfile": "org.example:evil:1.0.0=runtimeClasspath\n",
+            "build.gradle.kts": 'dependencies { implementation("org.example:evil:1.0.0") }\n'})
+        http = FakeHttp(osv={"Newtonsoft.Json": ["GHSA-5crp-9r3c-p9vr"], "org.example:evil": ["MAL-2026-1"]})
+        data = self.run_deps(http)
+        body = next(c[2] for c in http.calls if c[0] == "POST")
+        self.assertIn('"ecosystem": "NuGet"', body)
+        self.assertIn('"ecosystem": "Maven"', body)
+        mal = [f for f in data["findings"] if f["rule_id"] == "DEP-MALWARE-ADVISORY"]
+        self.assertEqual(mal[0]["severity"], "CRITICAL")
+        self.assertIn("org.example:evil", mal[0]["title"])
+        self.assertFalse([f for f in data["findings"] if "Newtonsoft" in f["title"] and f["severity"] != "INFO"])
+
+    def test_coverage_notes_gradle_no_lock(self):
+        self.write({"build.gradle.kts": 'dependencies { implementation("org.slf4j:slf4j-api:2.0.13") }\n',
+                    "pom.xml": "<project><artifactId>x</artifactId></project>",
+                    "A/A.csproj": '<Project><ItemGroup><PackageReference Include="Serilog" Version="3.1.1" />'
+                                  '</ItemGroup></Project>'})
+        notes = self.run_deps(FakeHttp())["coverage"]["notes"]
+        self.assertIn("Gradle transitive dependencies not resolved (no gradle.lockfile).", notes)
+        self.assertIn("Maven transitive dependencies not resolved.", notes)
+        self.assertIn("NuGet transitive dependencies not resolved (no packages.lock.json).", notes)
+
+    def test_private_feed_note(self):
+        self.write({"nuget.config": '<configuration><packageSources><clear /><add key="corp" '
+                                    'value="https://feed.example.invalid/v3/index.json" /></packageSources></configuration>',
+                    "A/A.csproj": '<Project><ItemGroup><PackageReference Include="Contoso.Core" Version="1.0.0" />'
+                                  '</ItemGroup></Project>'})
+        http = FakeHttp()
+        data = self.run_deps(http)
+        self.assertIn("1 NuGet/Maven packages come from repository-declared feeds and were not checked.",
+                      data["coverage"]["notes"])
+        self.assertFalse([c for c in http.calls if c[0] == "POST" and "Contoso" in c[2]])
+
 
 @unittest.skipUnless(os.environ.get("CSR_LIVE") == "1", "set CSR_LIVE=1 for live network smoke test")
 class LiveSmoke(unittest.TestCase):

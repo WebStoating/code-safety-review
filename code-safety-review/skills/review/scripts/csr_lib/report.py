@@ -13,9 +13,10 @@ RANK = {s: i for i, s in enumerate(SEV_ORDER)}
 IOC_EXCLUDE = re.compile(r"(^|\.)(example\.(com|org|net)|registry\.npmjs\.org|registry\.yarnpkg\.com|npmjs\.com|"
                          r"github\.com|githubusercontent\.com|pypi\.org|pythonhosted\.org|localhost|w3\.org|"
                          r"schemas?\.\w+\.\w+|json-schema\.org|nodejs\.org|python\.org|microsoft\.com|"
-                         r"visualstudio\.com|osv\.dev|mozilla\.org|apache\.org|opensource\.org)$", re.I)
-OTHER_LANGS = {".go": "Go", ".rs": "Rust", ".rb": "Ruby", ".java": "Java", ".kt": "Kotlin", ".php": "PHP",
-               ".cs": "C#", ".swift": "Swift", ".scala": "Scala", ".ex": "Elixir", ".dart": "Dart", ".c": "C",
+                         r"visualstudio\.com|osv\.dev|mozilla\.org|apache\.org|opensource\.org|nuget\.org|maven\.org|"
+                         r"gradle\.org|maven\.google\.com|dl\.google\.com)$", re.I)
+OTHER_LANGS = {".go": "Go", ".rs": "Rust", ".rb": "Ruby", ".php": "PHP",
+               ".swift": "Swift", ".scala": "Scala", ".ex": "Elixir", ".dart": "Dart", ".c": "C",
                ".cpp": "C++", ".lua": "Lua", ".pl": "Perl"}
 LIMITATIONS = [
     "Static analysis only: nothing from the repository or its dependencies was executed. Novel or heavily "
@@ -24,6 +25,7 @@ LIMITATIONS = [
     "data. For high-risk repos, run the review in a session without secrets loaded or inside a container.",
     "Known-vulnerability and malware databases (npm audit, OSV) only know what has been reported.",
     "`npm audit signatures` was not run: it verifies an installed node_modules tree, which this skill never creates.",
+    "No bytecode/IL analysis: .jar/.dll contents are listed and hashed, not decompiled.",
 ]
 
 
@@ -134,8 +136,8 @@ def _deps_md(deps: Optional[dict], scan: dict) -> str:
     if not deps:
         return "Dependency checks were not run (no `check_deps.py` output was provided)."
     pk = deps.get("packages") or []
-    out = [f"Packages inventoried: **{len(pk)}** (npm {sum(p['ecosystem'] == 'npm' for p in pk)}, "
-           f"PyPI {sum(p['ecosystem'] == 'PyPI' for p in pk)}; direct {sum(bool(p.get('direct')) for p in pk)}).", ""]
+    eco = ", ".join(f"{e} {sum(p['ecosystem'] == e for p in pk)}" for e in ("npm", "PyPI", "NuGet", "Maven"))
+    out = [f"Packages inventoried: **{len(pk)}** ({eco}; direct {sum(bool(p.get('direct')) for p in pk)}).", ""]
     life = [f for f in scan.get("findings") or [] if f["rule_id"] == "NODE-LIFECYCLE-SCRIPT"]
     inst = [p for p in pk if "install-script" in (p.get("flags") or [])]
     out.append("**Install / lifecycle scripts**")

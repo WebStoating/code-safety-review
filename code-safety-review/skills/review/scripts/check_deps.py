@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 from dataclasses import asdict
@@ -176,6 +177,19 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
                                 "(dependency-confusion safety).", count=len(private)).to_dict())
     coverage["notes"].append("`npm audit signatures` not run: it needs an installed node_modules tree, which this "
                              "skill never creates.")
+    rels = [f.rel for f in files if not f.rel.startswith(".git/") and "node_modules/" not in f.rel]
+    names = {r.rsplit("/", 1)[-1].lower() for r in rels}
+    if any(re.search(r"(^|/)[^/]+\.gradle(\.kts)?$", r) for r in rels) and not any(n.endswith("gradle.lockfile")
+                                                                                 for n in names):
+        coverage["notes"].append("Gradle transitive dependencies not resolved (no gradle.lockfile).")
+    if "pom.xml" in names:
+        coverage["notes"].append("Maven transitive dependencies not resolved.")
+    if any(r.lower().endswith((".csproj", ".fsproj", ".vbproj")) for r in rels) and "packages.lock.json" not in names:
+        coverage["notes"].append("NuGet transitive dependencies not resolved (no packages.lock.json).")
+    feed_private = [p for p in pkgs if p.ecosystem in ("NuGet", "Maven") and p.source == "private"]
+    if feed_private:
+        coverage["notes"].append(f"{len(feed_private)} NuGet/Maven packages come from repository-declared feeds and "
+                                 "were not checked.")
     if not any(p.ecosystem == "PyPI" for p in pkgs) and any(f.ext == ".py" for f in files):
         coverage["notes"].append("Python files present but no Python dependency manifest/lockfile found.")
     findings.sort(key=lambda f: -SEV_RANK[f["severity"]])
