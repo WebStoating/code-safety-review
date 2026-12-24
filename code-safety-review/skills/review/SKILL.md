@@ -4,7 +4,7 @@ description: Use when receiving or being asked to review an untrusted or third-p
 license: Apache-2.0
 compatibility: Python 3.9+ (standard library only). npm optional (npm audit, tarball inspection). Network optional (npm registry, OSV.dev, PyPI, nuget.org, Maven Central). Works in Claude Code and Codex.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   author: "WebStoating"
 ---
 
@@ -73,7 +73,10 @@ Inventories every package from manifests and lockfiles; runs `npm audit` on a sa
 the scratch dir; queries OSV.dev (including `MAL-` malicious-package records); flags typosquats,
 non-registry sources and unknown install scripts; and deep-audits flagged packages from their
 **published tarball** (the user's 10-minute npm audit:
-[references/npm-package-audit.md](references/npm-package-audit.md)). Add `--offline` if the user
+[references/npm-package-audit.md](references/npm-package-audit.md)). For NuGet and Maven it also
+checks registry metadata (age, versions, verified owner) of every pinned package, up to
+`--max-meta` (default 300), and inspects the published `.nupkg`/jar of every flagged package and
+every direct dependency, up to `--max-deep`. Add `--offline` if the user
 asked for no network. Never "fix" a failing step by running npm yourself inside `<repo>`.
 
 ### Step 3 — Draft report
@@ -103,7 +106,10 @@ Scanners miss novel payloads. Read, as text, with your file-reading tool:
 
    For a large minified bundle, read the flagged region (the finding's line), not the whole file.
 3. **Every agent instruction file** in `inventory.instruction_files`.
-4. **Every deep-audited package** in deps.json `deep_audits`: red flags + `scan_findings`.
+4. **Every deep-audited package** in deps.json `deep_audits`: red flags + `scan_findings`. For a
+   NuGet package with `nupkg-has-build-targets`/`nupkg-has-install-script`, read its
+   `build/*.targets` and `tools/*.ps1` under `tarball_dir`; for a jar with `jar-has-agent` or
+   `jar-has-annotation-processor`, read `META-INF/MANIFEST.MF` and the service files.
 5. **Obfuscated blobs:** check the `decoded` field; peel further layers by hand with pure
    decoders, e.g. `python3 -I -c 'import base64,sys;print(base64.b64decode(sys.argv[1]))' '<blob>'`.
 

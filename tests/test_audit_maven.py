@@ -110,6 +110,15 @@ class MavenAuditTests(unittest.TestCase):
         for kind, url in http.calls:
             self.assertTrue(url.startswith((CENTRAL, PORTAL, SEARCH)), url)
 
+    def test_metadata_network_failure_still_downloads(self):
+        base = CENTRAL + "org/x/tool/2.0/tool-2.0"
+        http = UrlHttp({}, {base + ".pom": POM.format(g="org.x", a="tool", x="").encode(), base + ".jar": jar({"a": "x"})})
+        out = audit_maven.deep_audit(self.pkg("org.x:tool", "2.0"), http, self.scratch, 5_000_000,
+                                     meta={"network_error": True, "red_flags": [], "error": "search timed out"})
+        self.assertIsNone(out["error"])
+        self.assertFalse(out.get("network_error"))
+        self.assertIn(base + ".jar", [c[1] for c in http.calls])
+
     def test_invalid_coordinate_not_fetched(self):
         http = UrlHttp()
         out = audit_maven.deep_audit(self.pkg("../x:y"), http, self.scratch, 5_000_000)

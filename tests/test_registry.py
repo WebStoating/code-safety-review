@@ -12,7 +12,7 @@ from pathlib import Path
 from tests._path import ROOT
 from tests.fixture_factory import CP, EVIL, PENV, FixtureDir, J, b64
 
-from csr_lib import registry
+from csr_lib import deps, registry
 from csr_lib.model import Severity
 import check_deps  # scripts/check_deps.py
 
@@ -462,6 +462,15 @@ class LiveSmoke(unittest.TestCase):
             self.assertTrue(data["osv"]["ran"], data["osv"])
             if shutil.which("npm"):
                 self.assertTrue(data["npm_audit"]["ran"], data["npm_audit"])
+
+    def test_live_nuget_maven_osv(self):
+        pk = [deps.Package("NuGet", "Newtonsoft.Json", "12.0.1", True, "registry", None, None, "x", []),
+              deps.Package("Maven", "org.apache.logging.log4j:log4j-core", "2.14.1", True, "registry", None, None,
+                           "x", [])]
+        res = registry.osv_query(pk, registry.Http(), max_details=0)
+        self.assertTrue(res["ran"], res)
+        got = {v["ecosystem"] for v in res["vulns"]}
+        self.assertEqual(got, {"NuGet", "Maven"})
 
 
 if __name__ == "__main__":

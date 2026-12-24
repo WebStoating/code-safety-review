@@ -139,9 +139,9 @@ def deep_audit(p: Package, http, scratch: Path, max_bytes: int, meta: Optional[d
     out["metadata"] = {k: v for k, v in meta.items() if k != "red_flags"}
     out["red_flags"] = list(meta.get("red_flags") or [])
     if meta.get("network_error"):
-        out["network_error"] = True
-        out["error"] = meta.get("error")
-        return out
+        # Only the metadata lookup failed: still try the artifact host; a real outage fails the download.
+        out["metadata"]["note"] = "registry metadata unavailable: " + str(meta.get("error") or "")
+        out["metadata"].pop("network_error", None)
     if not p.version:
         out["error"] = "no pinned version — artifact not downloaded"
         return out

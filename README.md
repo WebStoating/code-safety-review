@@ -20,7 +20,9 @@ What it catches:
 - Obfuscation: base64/hex/`fromCharCode`/`_0x`, decoded for you.
 - Typosquats, non-registry and unknown install-script dependencies, `npm audit`, and OSV.dev (`MAL-` records) for npm,
   PyPI, NuGet and Maven packages.
-- Deep audit of flagged packages from their published tarball. The skill never installs them.
+- Deep audit of flagged packages from their published tarball. The skill never installs them. NuGet and Maven
+  packages also get a registry metadata check (age, versions, verified owner), and every direct dependency's
+  `.nupkg`/jar is inspected for build targets, install scripts, analyzers, Java agents and annotation processors.
 - Git config/hook abuse (`core.fsmonitor`, `hooksPath`, filters, `ext::` submodules) and backdated commits.
 - Prompt injection in `SKILL.md`/`CLAUDE.md`/`AGENTS.md`/`.cursorrules`/…: override phrases, hidden
   comments, Unicode Tags, bidi, zero-width, variation-selector smuggling, and secret-exfiltration instructions.

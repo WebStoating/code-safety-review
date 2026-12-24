@@ -122,6 +122,14 @@ class NugetAuditTests(unittest.TestCase):
     def test_network_error_sets_flag(self):
         self.assertTrue(audit_nuget.metadata(self.pkg("Any.Thing"), UrlHttp(fail=True)).get("network_error"))
 
+    def test_metadata_network_failure_still_downloads(self):
+        url = f"{FLAT}some.lib/1.0.0/some.lib.1.0.0.nupkg"
+        http = UrlHttp({}, {url: nupkg({"lib/x.dll": b"MZ"})})
+        out = audit_nuget.deep_audit(self.pkg("Some.Lib"), http, self.scratch, 5_000_000,
+                                     meta={"network_error": True, "red_flags": [], "error": "timed out"})
+        self.assertIsNone(out["error"])
+        self.assertIn(url, [c[1] for c in http.calls])
+
     def test_invalid_id_not_fetched(self):
         http = UrlHttp()
         out = audit_nuget.deep_audit(self.pkg("../../etc"), http, self.scratch, 5_000_000)
