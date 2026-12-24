@@ -37,6 +37,16 @@ class ReportTests(unittest.TestCase):
         pos = [md.index(s) for s in SECTIONS]
         self.assertEqual(pos, sorted(pos))
 
+    def test_report_counts_four_ecosystems(self):
+        deps = {"packages": [{"ecosystem": e, "name": n, "version": "1.0.0", "direct": True, "source": "registry",
+                              "flags": []} for e, n in (("npm", "a"), ("PyPI", "b"), ("NuGet", "C"), ("Maven", "d:e"))],
+                "findings": [], "npm_audit": {}, "osv": {}, "deep_audits": [], "coverage": {}}
+        md = self.render("clean-dotnet-app", deps)
+        self.assertIn("NuGet 1", md)
+        self.assertIn("Maven 1", md)
+        self.assertNotIn("Not covered by dependency checks (code still pattern-scanned): C#", md)
+        self.assertIn("No bytecode/IL analysis", md)
+
     def test_clean_fixture_wording(self):
         md = self.render("clean-node-app")
         verdict_line = next(line for line in md.splitlines() if "Proposed verdict" in line)

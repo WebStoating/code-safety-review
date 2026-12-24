@@ -331,6 +331,14 @@ def _parse_py_lock(fe: FileEntry) -> List[dict]:
 
 # ------------------------------------------------------------------ collect ----
 
+def _key_name(p: "Package") -> str:
+    if p.ecosystem == "PyPI":
+        return pep503(p.name)
+    if p.ecosystem == "NuGet":
+        return p.name.lower()  # NuGet ids are case-insensitive
+    return p.name
+
+
 def collect(root: Path, files: List[FileEntry]) -> List[Package]:
     by_rel = {f.rel: f for f in files}
     scope_regs, default_reg = _npmrc_registries(files)
@@ -339,7 +347,7 @@ def collect(root: Path, files: List[FileEntry]) -> List[Package]:
     direct_py: Set[str] = set()
 
     def add(p: Package) -> None:
-        key = (p.ecosystem, p.name if p.ecosystem == "npm" else pep503(p.name), p.version)
+        key = (p.ecosystem, _key_name(p), p.version)
         cur = pkgs.get(key)
         if cur is None:
             pkgs[key] = p
@@ -415,6 +423,10 @@ def collect(root: Path, files: List[FileEntry]) -> List[Package]:
             continue  # an unpinned spec superseded by a locked/pinned version
         src = e.get("source") or ("private" if private else "registry")
         add(Package("PyPI", e["name"], e.get("version"), n in direct_py, src, e.get("resolved"), None, manifest))
+    from . import deps_nuget
+    deps_nuget.collect(files, add)
+    from . import deps_maven
+    deps_maven.collect(files, add)
     return sorted(pkgs.values(), key=lambda p: (p.ecosystem, p.name.lower(), p.version or ""))
 
 
@@ -517,8 +529,32 @@ def _allowlisted(name: str, allow: Set[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, a) for a in allow)
 
 
-def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str], popular_pypi: Set[str]) -> None:
+def maven_typosquat_of(coord: str, popular: Iterable[str]) -> Optional[str]:
+    """Popular groupId that `coord`'s groupId imitates, or None. Only the groupId is compared: Maven Central
+    publishes under a groupId only for its verified owner, so lookalike *groups* are the typosquat vector."""
+    if ":" not in coord:
+        return None
+    group = coord.split(":", 1)[0]
+    groups = {p.split(":", 1)[0] for p in popular if ":" in p}
+    if group in groups or len(group) < 7:
+        return None
+    g = group.lower()
+    for pg in sorted(groups):
+        pl = pg.lower()
+        if len(pl) < 7:
+            continue
+        if g == pl or _glyph(g) == _glyph(pl) or _within1(g, pl) or (len(g) >= 12 and _dist_le2(g, pl)):
+            if g.startswith(pl + ".") or pl.startswith(g + "."):
+                continue
+            return pg
+    return None
+
+
+def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str], popular_pypi: Set[str],
+                  popular_nuget: Iterable[str] = frozenset(), popular_maven: Iterable[str] = frozenset()) -> None:
     pypi_norm = {pep503(p) for p in popular_pypi}
+    nuget_map = {p.lower(): p for p in popular_nuget}
+    maven_pop = set(popular_maven)
     for p in pkgs:
         flags = []
         if p.source == "private":
@@ -528,15 +564,24 @@ def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str
         if p.has_install_script and p.ecosystem == "npm" and not _allowlisted(p.name, allowlist):
             flags.append("install-script")
         if p.source != "private":
-            pop = popular_npm if p.ecosystem == "npm" else pypi_norm
-            nm = p.name if p.ecosystem == "npm" else pep503(p.name)
-            t = typosquat_of(nm, pop)
+            if p.ecosystem == "NuGet":
+                t = typosquat_of(p.name.lower(), set(nuget_map)) if nuget_map else None
+                t = nuget_map.get(t, t) if t else None
+            elif p.ecosystem == "Maven":
+                t = maven_typosquat_of(p.name, maven_pop) if maven_pop else None
+            else:
+                pop = popular_npm if p.ecosystem == "npm" else pypi_norm
+                nm = p.name if p.ecosystem == "npm" else pep503(p.name)
+                t = typosquat_of(nm, pop)
             if t:
                 flags.append(f"typosquat:{t}")
         p.flags = flags
 
 
 def needs_deep_audit(p: Package) -> bool:
-    if "private" in p.flags or p.source == "file":
+    if "private" in p.flags or p.source in ("file", "private"):
         return False
-    return any(f != "private" for f in p.flags)
+    if any(f != "private" for f in p.flags):
+        return True
+    # NuGet/Maven lockfiles carry no install-script marker: every pinned direct dependency is inspected.
+    return p.ecosystem in ("NuGet", "Maven") and p.direct and bool(p.version)

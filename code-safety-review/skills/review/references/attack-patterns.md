@@ -9,9 +9,11 @@ like. Severities are the scanner's proposal; the agent decides the verdict
 2. Hidden payloads and files
 3. Node.js / JavaScript / TypeScript
 4. Python
-5. Git repository
-6. Dependencies (check_deps.py)
-7. Reference campaigns
+5. .NET (MSBuild, NuGet)
+6. JVM (Java, Kotlin, Gradle, Maven)
+7. Git repository
+8. Dependencies (check_deps.py)
+9. Reference campaigns
 
 ---
 
@@ -88,7 +90,49 @@ secret paths or whole-environment dumps; webhook/tunnel hosts or raw-IP URLs; kn
 | `PY-OBFUSCATION` | MEDIUM | Decodable base64/hex blobs, `chr()+chr()` chains. | Embedded test data. |
 | `PY-UNPARSEABLE` | INFO | `setup.py`/init files that are not valid Python 3 (regex-only checks). | Python 2 projects. |
 
-## 5. Git repository
+## 5. .NET (MSBuild, NuGet)
+
+Visual Studio and Rider run a **design-time build** when a solution is opened: MSBuild evaluates
+every project, `Directory.Build.props/.targets` and the `.targets` that NuGet packages contribute,
+and loads analyzers and source generators. Opening the folder is therefore enough to run code.
+
+| Rule | Severity | Looks for | Benign look-alike |
+|---|---|---|---|
+| `DOTNET-MSBUILD-EXEC` | MEDIUM → CRITICAL | `<Exec Command=…>` in `.csproj`/`.fsproj`/`.vbproj`/`.props`/`.targets`/`.proj`. HIGH when the target hooks `Build`, `BeforeBuild`, `CoreCompile`, `Restore`, `CollectPackageReferences`, design-time targets, or is listed in `InitialTargets`, and the command is not a standard tool. CRITICAL when the command matches the dangerous-command classifier. | SPA templates running `npm install` / `npm run build` before `Build` (MEDIUM). |
+| `DOTNET-MSBUILD-INLINE-TASK` | HIGH → CRITICAL | `<UsingTask TaskFactory="RoslynCodeTaskFactory\|CodeTaskFactory">` with inline C# code; CRITICAL when the code decodes-and-loads, downloads-and-runs or starts a dangerous process. | Small inline tasks that compute version strings. |
+| `DOTNET-MSBUILD-TASK-ASSEMBLY` | HIGH | `<UsingTask AssemblyFile=…>` pointing at a DLL shipped in the repo. | Build-tool repos that ship their own task DLL (still read it). |
+| `DOTNET-MSBUILD-IMPORT` | MEDIUM | `<Import Project=…>` of a URL or absolute path outside the repo. | Imports via `$(MSBuildExtensionsPath)` (ignored). |
+| `DOTNET-ANALYZER-LOCAL` | MEDIUM–HIGH | `<Analyzer Include=…>` of a DLL in the repo (HIGH), or a `ProjectReference` with `OutputItemType="Analyzer"` (MEDIUM: read the generator). Runs inside the compiler and the IDE. | In-repo source generators in large solutions. |
+| `DOTNET-NUGET-SOURCE` | INFO–HIGH | `nuget.config` feeds: HTTP/raw-IP/local-folder feeds (HIGH); extra feed without `<clear/>` or `packageSourceMapping` (MEDIUM, dependency confusion); `<clear/>` with only non-nuget.org feeds (MEDIUM: those packages are not checked). | `<clear/>` + nuget.org + company feed with source mapping (INFO). |
+| `DOTNET-NUSPEC-SCRIPT` | HIGH → CRITICAL | `tools/init.ps1`, `install.ps1`, `uninstall.ps1`: run by Visual Studio for packages.config packages. | Legacy packages that add a file reference. |
+| `DOTNET-LAUNCH-SETTINGS` | MEDIUM–HIGH | `launchSettings.json` profiles with `commandName: Executable` or dangerous `commandLineArgs` (runs on F5). | `commandName: Project`/`IISExpress`. |
+| `DOTNET-LOCAL-TOOL` | LOW–MEDIUM | `global.json` `msbuild-sdks` custom SDKs (MEDIUM); `dotnet-tools.json` local tools (LOW, checked as NuGet packages). | `Microsoft.Build.Traversal`, `dotnet-ef`. |
+| `DOTNET-DANGEROUS-COMBO` | MEDIUM → CRITICAL | C#/F#/VB: `Convert.FromBase64String` → `Assembly.Load`/`Process.Start`; `HttpClient`/`WebClient` near `Process.Start`/`Assembly.Load`; `Environment.GetEnvironmentVariables()` plus network; `Process.Start` of a dangerous command. Flags a `[ModuleInitializer]` (runs on assembly load). | Apps that call APIs or start known tools. |
+| `DOTNET-UNPARSEABLE` | MEDIUM | A project file with a DTD/entity declaration or broken XML. MSBuild never needs a DTD; scanned with regex instead. | Hand-edit slips. |
+
+## 6. JVM (Java, Kotlin, Gradle, Maven)
+
+IntelliJ IDEA, Android Studio and VS Code's Java extension **import/sync** the build on open: Gradle
+runs the configuration phase of `settings.gradle(.kts)`, every `build.gradle(.kts)`, `init` scripts,
+`buildSrc/` and included builds; Maven loads `.mvn/extensions.xml`, extensions and early-phase plugins.
+
+| Rule | Severity | Looks for | Benign look-alike |
+|---|---|---|---|
+| `JVM-GRADLE-SCRIPT-EXEC` | MEDIUM → CRITICAL | `ProcessBuilder`, `Runtime.exec`, `"…".execute()`, `exec {}`/`providers.exec`, `URL(…).text`/`openStream`, `GroovyShell`/`evaluate` in Gradle scripts, `buildSrc/` and `includeBuild` sources. Configuration-phase code (outside `doFirst`/`doLast` and lazily registered tasks) is HIGH because a sync runs it; CRITICAL with decode/network → exec, env dump + network, or a dangerous command. Inside task actions: MEDIUM. | `exec { commandLine("git", "describe") }` for versioning; `tasks.register<Exec>` running `npm`. |
+| `JVM-GRADLE-REMOTE-SCRIPT` | HIGH → CRITICAL | `apply from: "https://…"` / `apply(from = "…")` downloads a build script and runs it at IDE sync. CRITICAL for http, raw-IP, paste and webhook hosts. | A company-internal shared script over https; still unreviewable from the repo, so read it before syncing. |
+| `JVM-GRADLE-WRAPPER` | LOW → CRITICAL | `distributionUrl` off `services.gradle.org` (HIGH; CRITICAL on HTTP/raw IP); no `distributionSha256Sum` (LOW); `gradle-wrapper.jar` not in `assets/gradle-wrapper-checksums.txt` (MEDIUM, HIGH with an unofficial URL or a modified `gradlew`); `gradlew`/`gradlew.bat` with download code (HIGH). | A wrapper jar newer than the checksum snapshot: compare with the official release. |
+| `JVM-GRADLE-REPO` | INFO–HIGH | Repositories over HTTP, raw IP, `file:` (HIGH); company HTTPS repos (INFO); `mavenLocal()` (LOW). | `mavenCentral()`, `google()`, `gradlePluginPortal()`. |
+| `JVM-GRADLE-PROPS` | MEDIUM–HIGH | `org.gradle.jvmargs` with `-javaagent:`/`-agentpath:` (HIGH); proxy overrides; `org.gradle.java.home` inside the repo. | Heap and encoding flags. |
+| `JVM-MAVEN-PLUGIN-EXEC` | MEDIUM → CRITICAL | `exec-maven-plugin`, `maven-antrun-plugin` (`<exec>`, `<java>`, `<script>`, `<get>`), GMavenPlus/groovy scripts. HIGH when bound to `validate`/`initialize`/`generate-*`/`process-*` (run by imports) and not a standard tool; CRITICAL on a dangerous command or script. | `exec-maven-plugin` running `npm run build` for a frontend (MEDIUM). |
+| `JVM-MAVEN-EXTENSIONS` | MEDIUM–HIGH | `.mvn/extensions.xml` core extensions (HIGH); `<extensions>true</extensions>` on plugins outside well-known groups (MEDIUM). | Tycho, Quarkus, `os-maven-plugin`. |
+| `JVM-MAVEN-CONFIG` | MEDIUM–HIGH | `.mvn/jvm.config` `-javaagent` (HIGH); `.mvn/maven.config` `-s`/`--settings`/repo overrides; Maven wrapper `distributionUrl`/`wrapperUrl` off `repo.maven.apache.org` (HIGH; CRITICAL on HTTP/raw IP); unknown `maven-wrapper.jar` checksum; modified `mvnw`. | Official wrapper files. |
+| `JVM-MAVEN-REPO` | INFO–HIGH | `<repositories>`/`<pluginRepositories>` like `JVM-GRADLE-REPO`; a shipped Maven `settings.xml` with mirrors (MEDIUM). | Company Nexus/Artifactory over HTTPS. |
+| `JVM-ANNOTATION-PROCESSOR` | MEDIUM–HIGH | `META-INF/services/javax.annotation.processing.Processor` in the repo; HIGH when the processor source has process, network or class-loading code. Runs inside `javac` and the IDE. | Projects that build their own processor. |
+| `JVM-ANT-EXEC` | MEDIUM–HIGH | `build.xml` `<exec>`, `<java>`, `<script>`, `<get>`; HIGH with a dangerous command. | Legacy Ant builds. |
+| `JVM-DANGEROUS-COMBO` | CRITICAL | Java/Kotlin/Groovy: `Base64` decode → `defineClass`/`ScriptEngine.eval`/`exec`; network → `Runtime.exec`/`ProcessBuilder`; `System.getenv()` (whole map) + network; exec of a dangerous command. Notes static initializers. | — |
+| `JVM-UNPARSEABLE` | MEDIUM | `pom.xml` with a DTD/entities or broken XML. | — |
+
+## 7. Git repository
 
 git is only invoked when `.git/config` has nothing executable, and always with hooks, fsmonitor,
 pager, external diff and textconv disabled, and with system/global config ignored.
@@ -102,21 +146,30 @@ pager, external diff and textconv disabled, and with system/global config ignore
 | `GIT-BACKDATED` | MEDIUM | Commits touching `.vscode/`, `package.json`, `.npmrc`, `setup.py`, `*.pth`, agent files etc. where author date and committer date differ by more than 30 days (TasksJacker backdating). |
 | `GIT-UNTRACKED-AUTORUN` | MEDIUM | Auto-run or agent files present on disk but not tracked by git (added outside history, or git-ignored). |
 
-## 6. Dependencies (check_deps.py)
+## 8. Dependencies (check_deps.py)
 
 | Rule | Severity | Looks for |
 |---|---|---|
 | `DEP-MALWARE-ADVISORY` | CRITICAL | OSV `MAL-*` record or npm audit malware advisory for the exact version. |
-| `DEP-TYPOSQUAT` | HIGH | Near-miss of a popular npm/PyPI name: edit distance 1 (or 2 for long names), separator tricks (`crossenv`), homoglyphs (`rn`→`m`, `0`→`o`), affixes (`-js`, `node-`, `-utilz`), lookalike scopes (`@typescript_eslint`). |
+| `DEP-TYPOSQUAT` | HIGH | Near-miss of a popular npm/PyPI/NuGet name: edit distance 1 (or 2 for long names), separator tricks (`crossenv`), homoglyphs (`rn`→`m`, `0`→`o`), affixes (`-js`, `node-`, `-utilz`), lookalike scopes (`@typescript_eslint`). For Maven, a groupId that imitates a popular one (`com.fasterxmI…`); Central only lets a namespace's owner publish under it. |
 | `DEP-INSTALL-SCRIPT` | MEDIUM → CRITICAL | Locked package with `hasInstallScript`/`requiresBuild` not on `assets/install-script-allowlist.txt`. Raised to the worst severity found in its published tarball. |
-| `DEP-DEEP-RED-FLAGS` | HIGH | Two or more of: `age<30d`, `version-age<7d`, `versions<=3`, `install-script:*`, `deps>=20`, `maintainer-changed:*`, `tarball-has-binary`, `tarball-has-env`, `not-on-public-registry`, `scan:high`. |
+| `DEP-DEEP-RED-FLAGS` | HIGH | Two or more of: `age<30d`, `version-age<7d`, `versions<=3`, `install-script:*`, `deps>=20`, `maintainer-changed:*`, `tarball-has-binary`, `tarball-has-env`, `not-on-public-registry`, `scan:high`; for NuGet/Maven
+`age<30d`, `version-age<7d`, `versions<=3`, `unverified-reserved-prefix` (a `Microsoft.`/`System.`/`Azure.`/
+`AWSSDK.`/`Google.Cloud.` id from an owner nuget.org has not verified), `not-on-registry`, `scan:high`; these count
+even when the package was not downloaded (content flags such as `nupkg-has-build-targets` feed `DEP-BUILD-HOOK` instead). |
 | `DEP-NONREGISTRY` | MEDIUM | Git/URL dependencies, including lockfile "versions" like `github:user/repo`. Never fetched (fetching an attacker URL reveals the review and can be served a clean decoy); review manually. A registry-shaped URL counts as a private registry only if the repo's own `.npmrc`/`.yarnrc` declares that host. |
+| `DEP-BUILD-HOOK` | MEDIUM → CRITICAL | Inspected NuGet package that ships `build/`/`buildTransitive/` `.targets`/`.props` or `tools/*.ps1`, or a Maven artifact with a Java agent manifest or exec plugin in its POM. These run during restore, build or IDE load. Raised to the worst severity found when the package contents are scanned. |
 | `DEP-PRIVATE` | INFO | Packages from a private registry: never looked up publicly (dependency-confusion safety). |
+
+NuGet and Maven packages are inventoried from project files, `Directory.Packages.props`,
+`packages.lock.json`, `packages.config`, `dotnet-tools.json`, `pom.xml` (with in-repo parent
+properties), Gradle scripts, `libs.versions.toml` and `gradle.lockfile`, and are checked against OSV.
+Without a lockfile, transitive Gradle/Maven/NuGet dependencies are not known; the report says so.
 
 Known CVEs from `npm audit` and OSV (`GHSA-*`, `CVE-*`, `PYSEC-*`) are listed in the report's
 dependency section and do **not** affect the verdict.
 
-## 7. Reference campaigns
+## 9. Reference campaigns
 
 - **VS Code tasks.json infostealer (ThreatLocker).** A hidden `folderOpen` task with an OS-specific
   command fetches `vscode-load[.]onrender[.]com/settings/<os>` into `cmd`/`sh`. The bootstrap installs
@@ -142,3 +195,11 @@ dependency section and do **not** affect the verdict.
 - **TasksJacker.** Compromised accounts inject `.vscode/tasks.json` with backdated commits and
   spoofed authors.
 - **Mini Shai-Hulud.** An npm worm that copies the `runOn: folderOpen` technique.
+- **Malicious NuGet packages.** Typosquats of popular packages ship `build/<id>.targets` (imported
+  into every consuming build and the IDE's design-time build) or `tools/init.ps1` that download and
+  run a second stage; others hide the loader in a module initializer.
+- **Typosquatted Maven/Gradle artifacts.** Lookalike groupIds (`com.fasterxmI` with a capital I) and
+  plugin ids publish jars whose static initializers or annotation processors fetch payloads at
+  compile time.
+- **Tampered Gradle wrapper.** A repo ships a modified `gradle-wrapper.jar` or a `distributionUrl`
+  pointing at an attacker host, so the first sync runs the attacker's "Gradle".

@@ -2,6 +2,7 @@
 metadata, tarball download + safe extraction + static scan. Nothing downloaded is ever executed."""
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -44,7 +45,7 @@ class Http:
 
     def get_json(self, url: str, timeout: int = 30) -> Any:
         with urllib.request.urlopen(self._req(url), timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            return decode_json_body(r.read())
 
     def post_json(self, url: str, body: Any, timeout: int = 30) -> Any:
         req = self._req(url, json.dumps(body).encode(), "application/json")
@@ -64,6 +65,13 @@ class Http:
                     raise ValueError(f"download exceeds {max_bytes} bytes")
                 fh.write(chunk)
         return dest
+
+
+def decode_json_body(body: bytes) -> Any:
+    """JSON from a response body; some registries (nuget.org registration) always serve gzip."""
+    if body[:2] == b"\x1f\x8b":
+        body = gzip.decompress(body)
+    return json.loads(body.decode("utf-8"))
 
 
 # ------------------------------------------------------------------ npm env ----

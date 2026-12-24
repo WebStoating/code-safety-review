@@ -52,8 +52,9 @@ _Agent summary: pending agent review_
 ## 9. Safe next steps
 
 - Do **not** open this folder in VS Code / Cursor / JetBrains as a trusted workspace until the verdict above is reviewed. Set `"task.allowAutomaticTasks": "off"` in your user settings.
+- Do **not** open .NET or Java/Kotlin projects in Visual Studio, Rider, IntelliJ IDEA or Android Studio before the verdict: loading the project runs MSBuild targets, source generators, Gradle scripts and Maven extensions. Do not run `dotnet restore`/`build`, `msbuild`, `nuget`, `gradle`/`./gradlew` or `mvn`/`./mvnw` from this folder.
 - Do not run `npm install`, `pip install`, tests, builds or dev servers from this folder on your workstation. If you must, use a disposable container/VM with no credentials, and `npm ci --ignore-scripts --allow-git=none` / `pnpm` (scripts off by default) / `pip install --only-binary :all:`.
 - If the verdict is MALICIOUS and the folder was already opened as trusted or dependencies were installed: disconnect, rotate npm/GitHub/cloud/SSH credentials and browser sessions, and check for persistence (launch agents, cron, shell rc files, VS Code extensions).
-- Report malicious packages to the registry (npm: `npm report`/security@npmjs.com, PyPI: "Report project as malware").
+- Report malicious packages to the registry (npm: `npm report`/security@npmjs.com, PyPI: "Report project as malware", NuGet: "Report package" on nuget.org, Maven Central: Sonatype Central support).
 
 _Repository-specific steps: pending agent review_

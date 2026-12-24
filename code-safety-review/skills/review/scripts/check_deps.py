@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 from dataclasses import asdict
@@ -21,7 +22,7 @@ from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from csr_lib import deps, registry, walker  # noqa: E402
+from csr_lib import audit_maven, audit_nuget, deps, registry, walker  # noqa: E402
 from csr_lib.model import Finding, Severity  # noqa: E402
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -32,19 +33,56 @@ def _finding(rule: str, sev: Severity, p: deps.Package, title: str, snippet: str
     return Finding(rule, sev, p.manifest, None, title, snippet, detail).to_dict()
 
 
+AUDITORS = {"NuGet": audit_nuget, "Maven": audit_maven}
+REPUTATION_FLAGS = {"age<30d", "version-age<7d", "versions<=3", "unverified-reserved-prefix", "not-on-registry",
+                    "scan:high"}
+BUILD_HOOK_FLAGS = {"nupkg-has-build-targets", "nupkg-has-install-script", "jar-has-agent", "pom-has-exec-plugin"}
+
+
 def _priority(p: deps.Package) -> int:
     f = " ".join(p.flags)
     if "malware-advisory" in f:
         return 0
     if "typosquat" in f:
         return 1
-    if "non-registry" in f:
+    if "meta:" in f:
         return 2
-    return 3
+    if "non-registry" in f or "install-script" in f:
+        return 3
+    return 4
+
+
+def _metadata_pass(pkgs: List[deps.Package], http: Any, max_meta: int, coverage: Dict[str, Any]) -> Dict[tuple, dict]:
+    """Registry metadata for every pinned public NuGet/Maven package (direct first), capped at max_meta."""
+    todo = sorted([p for p in pkgs if p.ecosystem in AUDITORS and p.version and p.source == "registry"],
+                  key=lambda p: (not p.direct, p.name.lower()))
+    out: Dict[tuple, dict] = {}
+    down = False
+    for i, p in enumerate(todo):
+        if down:
+            coverage["not_audited"].append({"name": p.name, "reason": "network unavailable — metadata skipped"})
+            continue
+        if i >= max_meta:
+            coverage["not_audited"].append({"name": p.name, "reason": "max-meta"})
+            continue
+        try:
+            m = AUDITORS[p.ecosystem].metadata(p, http)
+        except Exception as e:  # one bad response must not abort the run
+            m = {"red_flags": [], "error": f"{type(e).__name__}: {e}"}
+        out[(p.ecosystem, p.name)] = m
+        if m.get("network_error"):
+            down = True
+            coverage["notes"].append("Network failure during NuGet/Maven metadata checks; remaining packages skipped.")
+            continue
+        for fl in m.get("red_flags") or []:
+            p.flags.append("meta:" + fl)
+        if m.get("verified") and p.name.lower().startswith(audit_nuget.RESERVED_PREFIXES):
+            p.flags = [f for f in p.flags if not f.startswith("typosquat:")]  # owner holds the reserved prefix
+    return out
 
 
 def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, max_bytes: int = 5_000_000,
-        runner: Any = None, http: Any = None) -> Dict[str, Any]:
+        runner: Any = None, http: Any = None, max_meta: int = 300) -> Dict[str, Any]:
     runner = runner or registry.Runner()
     http = http or registry.Http()
     root = Path(root).resolve()
@@ -55,7 +93,8 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
     allow = deps.load_list(ASSETS / "install-script-allowlist.txt")
     pop_npm = deps.load_list(ASSETS / "popular-npm.txt")
     pop_pypi = deps.load_list(ASSETS / "popular-pypi.txt")
-    deps.flag_packages(pkgs, allow, pop_npm, pop_pypi)
+    deps.flag_packages(pkgs, allow, pop_npm, pop_pypi, deps.load_list(ASSETS / "popular-nuget.txt"),
+                       deps.load_list(ASSETS / "popular-maven.txt"))
 
     coverage: Dict[str, Any] = {"not_audited": [], "notes": []}
     findings: List[dict] = []
@@ -104,6 +143,7 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
         if (p.ecosystem, p.name) in malicious and "malware-advisory" not in p.flags:
             p.flags.append("malware-advisory")
 
+    meta_by = {} if offline else _metadata_pass(pkgs, http, max_meta, coverage)
     candidates = sorted([p for p in pkgs if deps.needs_deep_audit(p)], key=_priority)
     deep: List[Dict[str, Any]] = []
     if not offline:
@@ -118,6 +158,9 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
             try:
                 if p.source in ("git", "url"):
                     deep.append(registry.deep_audit_url(p, http, scratch, max_bytes))
+                elif p.ecosystem in AUDITORS:
+                    deep.append(AUDITORS[p.ecosystem].deep_audit(p, http, scratch, max_bytes,
+                                                                 meta_by.get((p.ecosystem, p.name))))
                 elif p.ecosystem == "npm":
                     deep.append(registry.deep_audit_npm(p, runner, http, scratch, max_bytes))
                 else:
@@ -162,10 +205,24 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
                                          f"{p.name} comes from {p.source}, not the registry", str(p.resolved)[:200],
                                          "Bypasses registry malware takedowns; git deps can ship .npmrc/prepare "
                                          "payloads that run even with --ignore-scripts."))
-        if d and len(d.get("red_flags", [])) >= 2:
+        m = meta_by.get((p.ecosystem, p.name)) or {}
+        if d and p.ecosystem in AUDITORS:
+            hooks = [f for f in d.get("red_flags", []) if f in BUILD_HOOK_FLAGS]
+            if hooks:
+                sev = Severity(max(Severity.MEDIUM, worst)) if worst >= Severity.HIGH else Severity.MEDIUM
+                findings.append(_finding("DEP-BUILD-HOOK", sev, p,
+                                         f"{p.name}@{d.get('version')} runs code in your build",
+                                         ", ".join(hooks), "NuGet build/*.targets and tools/*.ps1 run on restore, "
+                                         "build and IDE load; Java agents and Maven exec plugins run code during the "
+                                         "build. " + (f"Its package has {Severity(worst).name} scan findings."
+                                                      if worst >= Severity.HIGH else "Review what they do.")))
+        # NuGet/Maven: reputation flags count even when the package was not downloaded (max-deep, offline host).
+        src = d if d else (m if p.ecosystem in AUDITORS else None)
+        rep = [f for f in (src or {}).get("red_flags", []) if p.ecosystem not in AUDITORS or f in REPUTATION_FLAGS]
+        if src and len(rep) >= 2:
             findings.append(_finding("DEP-DEEP-RED-FLAGS", Severity.HIGH, p,
-                                     f"{p.name}@{d.get('version')} has {len(d['red_flags'])} registry red flags",
-                                     ", ".join(d["red_flags"])[:300],
+                                     f"{p.name}@{p.version} has {len(rep)} registry red flags",
+                                     ", ".join(rep)[:300],
                                      "Young/obscure package, install scripts, maintainer change or suspicious "
                                      "tarball contents. Review the deep-audit section."))
     private = [p.name for p in pkgs if p.source == "private"]
@@ -176,6 +233,19 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
                                 "(dependency-confusion safety).", count=len(private)).to_dict())
     coverage["notes"].append("`npm audit signatures` not run: it needs an installed node_modules tree, which this "
                              "skill never creates.")
+    rels = [f.rel for f in files if not f.rel.startswith(".git/") and "node_modules/" not in f.rel]
+    names = {r.rsplit("/", 1)[-1].lower() for r in rels}
+    if any(re.search(r"(^|/)[^/]+\.gradle(\.kts)?$", r) for r in rels) and not any(n.endswith("gradle.lockfile")
+                                                                                 for n in names):
+        coverage["notes"].append("Gradle transitive dependencies not resolved (no gradle.lockfile).")
+    if "pom.xml" in names:
+        coverage["notes"].append("Maven transitive dependencies not resolved.")
+    if any(r.lower().endswith((".csproj", ".fsproj", ".vbproj")) for r in rels) and "packages.lock.json" not in names:
+        coverage["notes"].append("NuGet transitive dependencies not resolved (no packages.lock.json).")
+    feed_private = [p for p in pkgs if p.ecosystem in ("NuGet", "Maven") and p.source == "private"]
+    if feed_private:
+        coverage["notes"].append(f"{len(feed_private)} NuGet/Maven packages come from repository-declared feeds and "
+                                 "were not checked.")
     if not any(p.ecosystem == "PyPI" for p in pkgs) and any(f.ext == ".py" for f in files):
         coverage["notes"].append("Python files present but no Python dependency manifest/lockfile found.")
     findings.sort(key=lambda f: -SEV_RANK[f["severity"]])
@@ -202,6 +272,7 @@ def main(argv=None) -> int:
     ap.add_argument("--scratch", help="work dir for npm audit copies and downloaded tarballs (default: new temp dir)")
     ap.add_argument("--offline", action="store_true", help="no network: skip npm audit, OSV and deep audits")
     ap.add_argument("--max-deep", type=int, default=25)
+    ap.add_argument("--max-meta", type=int, default=300, help="cap on NuGet/Maven registry metadata lookups")
     ap.add_argument("--max-bytes", type=int, default=5_000_000)
     a = ap.parse_args(argv)
     root = Path(a.repo).expanduser()
@@ -213,7 +284,7 @@ def main(argv=None) -> int:
     if scratch == root or root in scratch.parents:
         print("error: --scratch must be outside the reviewed repository", file=sys.stderr)
         return 1
-    data = run(root, scratch, a.offline, a.max_deep, a.max_bytes)
+    data = run(root, scratch, a.offline, a.max_deep, a.max_bytes, max_meta=a.max_meta)
     out = Path(a.json_out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2, ensure_ascii=True))

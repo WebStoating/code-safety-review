@@ -34,7 +34,31 @@ references a missing file), or it is unusual for the project's stated purpose.
 | `requirements.txt --index-url https://pypi.company…` | Single private index. | `--extra-index-url` (dependency confusion) combined with unknown/unpinned internal names. |
 | `conftest.py` | Fixtures and hooks. | Module-level network, exec or credential access (runs whenever pytest runs). |
 | `AGENTS.md` / `CLAUDE.md` | Build/test commands and style rules for contributors. | Addresses reviewers/scanners, claims approval, hides text, asks to keep things from the user, or asks to read/send secrets. |
+| `<Exec Command="npm install" />` before `Build` (ASP.NET SPA templates) | Runs only `npm`/`node` on the project's own frontend. | Runs a repo script you have not read, PowerShell with `-enc`, or downloads something. |
+| `Nerdbank.GitVersioning`, `GitVersion`, `MinVer` targets | Package targets that read git history for a version number. | A lookalike package id, or targets added directly to the repo that call out to the network. |
+| Roslyn analyzers (`StyleCop.Analyzers`, `Microsoft.CodeAnalysis.*`) | Published packages referenced with `PackageReference`. | A DLL shipped in the repo and loaded via `<Analyzer Include>`, or a source generator project with process/network code. |
+| `exec {}` / `providers.exec` in Gradle | Inside a task action, running `git describe` or `npm`. | Top-level (configuration phase) code, or anything that downloads, decodes or pipes to a shell — a sync runs it. |
+| Spotless, ktlint, detekt, Android Gradle Plugin | Applied from `plugins {}` with a published version. | Plugin id that is a near-miss of a popular one, or comes from an HTTP/raw-IP repository. |
+| `exec-maven-plugin` / `frontend-maven-plugin` | Builds the frontend with `npm` in a normal phase. | Bound to `validate`/`initialize` and runs `bash -c` with a download, or a repo script. |
+| Lombok, MapStruct, Dagger processors | Published dependencies on the annotation-processor path. | A processor defined in the repo whose source loads classes from decoded bytes or contacts hosts. |
+| `gradle-wrapper.jar` with an unknown checksum | Matches the official jar for the declared Gradle version (newer than the shipped checksum list). | `distributionUrl` not on `services.gradle.org`, or `gradlew` was edited to download something. |
 | Git hooks in `.git/hooks/` | Never expected in a folder handed to you. | Always report; if they execute network/shell commands, MALICIOUS. |
+
+## NuGet / Maven package audit
+
+`check_deps.py` downloads the published `.nupkg` or jar (never restores it) for flagged and direct
+packages. Read the red flags this way:
+
+| Flag | Meaning | Usually benign when |
+|---|---|---|
+| `age<30d`, `version-age<7d`, `versions<=3` | New package or brand-new release. | The project is new and the owner is the one you expect. Two of these together raise `DEP-DEEP-RED-FLAGS`. |
+| `unverified-reserved-prefix` | `Microsoft.*`/`System.*`/`Azure.*`/… id from an owner nuget.org has not verified. | Practically never: reserved prefixes are for verified owners. |
+| `nupkg-has-build-targets` | `build/`/`buildTransitive/` `.targets`/`.props` are imported into every consuming build and the IDE. | They set properties or copy files (xunit, SourceLink, GitVersioning). Read them under `tarball_dir`. |
+| `nupkg-has-install-script` | `tools/init.ps1`/`install.ps1`, run by Visual Studio for packages.config projects. | Very old packages that add a file; anything with network or `iex` is malicious. |
+| `nupkg-has-analyzer` | Analyzer/source generator DLLs that run in the compiler and IDE. | Well-known analyzer packages. |
+| `jar-has-agent` | `Premain-Class`/`Agent-Class` in the manifest. | Profilers and mocking agents you knowingly use (JaCoCo, ByteBuddy agent). |
+| `jar-has-annotation-processor`, `jar-has-services` | Code loaded by `javac` or via `ServiceLoader`. | Lombok, MapStruct, JDBC drivers. |
+| `pom-has-exec-plugin` | The artifact's own POM runs commands when *it* is built. | Common in tool projects; matters only if you build that project. |
 
 ## Downgrading a HIGH/CRITICAL finding
 

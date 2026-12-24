@@ -12,7 +12,7 @@ from pathlib import Path
 from tests._path import ROOT
 from tests.fixture_factory import CP, EVIL, PENV, FixtureDir, J, b64
 
-from csr_lib import registry
+from csr_lib import deps, registry
 from csr_lib.model import Severity
 import check_deps  # scripts/check_deps.py
 
@@ -268,6 +268,198 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(data["tool"], "code-safety-review/check-deps")
             self.assertTrue(any(p["name"] == "requests" for p in data["packages"]))
 
+class NugetMavenOsvTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.scratch = Path(self.tmp.name) / "scratch"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, files):
+        for rel, content in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+
+    def run_deps(self, http):
+        return check_deps.run(self.root, self.scratch, offline=False, max_deep=0, max_bytes=5_000_000,
+                              runner=FakeRunner(npm=False), http=http)
+
+    def test_osv_queries_nuget_and_maven(self):
+        self.write({
+            "App/packages.lock.json": '{"version": 1, "dependencies": {"net8.0": {"Newtonsoft.Json": '
+                                      '{"type": "Direct", "resolved": "12.0.1"}}}}',
+            "gradle.lockfile": "org.example:evil:1.0.0=runtimeClasspath\n",
+            "build.gradle.kts": 'dependencies { implementation("org.example:evil:1.0.0") }\n'})
+        http = FakeHttp(osv={"Newtonsoft.Json": ["GHSA-5crp-9r3c-p9vr"], "org.example:evil": ["MAL-2026-1"]})
+        data = self.run_deps(http)
+        body = next(c[2] for c in http.calls if c[0] == "POST")
+        self.assertIn('"ecosystem": "NuGet"', body)
+        self.assertIn('"ecosystem": "Maven"', body)
+        mal = [f for f in data["findings"] if f["rule_id"] == "DEP-MALWARE-ADVISORY"]
+        self.assertEqual(mal[0]["severity"], "CRITICAL")
+        self.assertIn("org.example:evil", mal[0]["title"])
+        self.assertFalse([f for f in data["findings"] if "Newtonsoft" in f["title"] and f["severity"] != "INFO"])
+
+    def test_coverage_notes_gradle_no_lock(self):
+        self.write({"build.gradle.kts": 'dependencies { implementation("org.slf4j:slf4j-api:2.0.13") }\n',
+                    "pom.xml": "<project><artifactId>x</artifactId></project>",
+                    "A/A.csproj": '<Project><ItemGroup><PackageReference Include="Serilog" Version="3.1.1" />'
+                                  '</ItemGroup></Project>'})
+        notes = self.run_deps(FakeHttp())["coverage"]["notes"]
+        self.assertIn("Gradle transitive dependencies not resolved (no gradle.lockfile).", notes)
+        self.assertIn("Maven transitive dependencies not resolved.", notes)
+        self.assertIn("NuGet transitive dependencies not resolved (no packages.lock.json).", notes)
+
+    def test_private_feed_note(self):
+        self.write({"nuget.config": '<configuration><packageSources><clear /><add key="corp" '
+                                    'value="https://feed.example.invalid/v3/index.json" /></packageSources></configuration>',
+                    "A/A.csproj": '<Project><ItemGroup><PackageReference Include="Contoso.Core" Version="1.0.0" />'
+                                  '</ItemGroup></Project>'})
+        http = FakeHttp()
+        data = self.run_deps(http)
+        self.assertIn("1 NuGet/Maven packages come from repository-declared feeds and were not checked.",
+                      data["coverage"]["notes"])
+        self.assertFalse([c for c in http.calls if c[0] == "POST" and "Contoso" in c[2]])
+
+class NugetMavenAuditFlowTests(unittest.TestCase):
+    REG = "https://api.nuget.org/v3/registration5-gz-semver2/"
+    FLAT = "https://api.nuget.org/v3-flatcontainer/"
+    SEARCH = "https://azuresearch-usnc.nuget.org/query"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.scratch = Path(self.tmp.name) / "scratch"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, files):
+        for rel, content in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+
+    def http(self, old=(), young=(), verified=(), downloads=None):
+        from tests.test_audit_nuget import UrlHttp, iso, registration
+
+        class FlowHttp(UrlHttp):
+            def post_json(self, url, body, timeout=30):
+                self.calls.append(("POST", url))
+                return {"results": [{} for _ in body["queries"]]}
+
+        docs = {}
+        for pid in old:
+            docs[self.REG + pid.lower() + "/"] = registration(pid, [f"{i}.0.0" for i in range(1, 11)], iso(3000))
+        for pid in young:
+            docs[self.REG + pid.lower() + "/"] = registration(pid, ["1.0.0"], iso(2))
+        docs[self.SEARCH] = {"data": [{"id": v, "verified": True} for v in verified]}
+        return FlowHttp(docs, downloads or {})
+
+    def run_deps(self, http, **kw):
+        return check_deps.run(self.root, self.scratch, offline=kw.get("offline", False), max_deep=kw.get("max_deep", 25),
+                              max_bytes=5_000_000, runner=FakeRunner(npm=False), http=http,
+                              max_meta=kw.get("max_meta", 300))
+
+    def csproj(self, refs):
+        return "<Project><ItemGroup>" + "".join(
+            f'<PackageReference Include="{n}" Version="{v}" />' for n, v in refs) + "</ItemGroup></Project>"
+
+    def nupkg_url(self, pid, ver):
+        return f"{self.FLAT}{pid.lower()}/{ver}/{pid.lower()}.{ver}.nupkg"
+
+    def test_max_meta_cap(self):
+        deps_ = ",".join(f'"Pkg.N{i}": {{"type": "Transitive", "resolved": "1.0.0"}}' for i in range(1000))
+        self.write({"A/packages.lock.json": '{"version": 1, "dependencies": {"net8.0": {' + deps_ + "}}}"})
+        http = self.http()
+        data = self.run_deps(http, max_meta=10, max_deep=0)
+        reg_gets = [c for c in http.calls if c[0] == "GET" and c[1].startswith(self.REG)]
+        self.assertEqual(len(reg_gets), 10)
+        self.assertEqual(len([x for x in data["coverage"]["not_audited"] if x["reason"] == "max-meta"]), 990)
+
+    def test_direct_dependency_deep_audited_without_flags(self):
+        from tests.test_audit_nuget import nupkg
+        self.write({"A/A.csproj": self.csproj([("Serilog", "10.0.0")])})
+        http = self.http(old=["Serilog"], verified=["Serilog"],
+                         downloads={self.nupkg_url("Serilog", "10.0.0"): nupkg({"lib/net8.0/Serilog.dll": b"MZ"})})
+        data = self.run_deps(http)
+        self.assertEqual([c[1] for c in http.calls if c[0] == "DOWNLOAD"], [self.nupkg_url("Serilog", "10.0.0")])
+        self.assertEqual([d["name"] for d in data["deep_audits"]], ["Serilog"])
+        self.assertFalse([f for f in data["findings"] if f["severity"] in ("HIGH", "CRITICAL")])
+
+    def test_transitive_unflagged_not_downloaded(self):
+        self.write({"A/packages.lock.json": '{"version": 1, "dependencies": {"net8.0": {"Old.Lib": '
+                                            '{"type": "Transitive", "resolved": "10.0.0"}}}}'})
+        http = self.http(old=["Old.Lib"])
+        self.run_deps(http)
+        self.assertFalse([c for c in http.calls if c[0] == "DOWNLOAD"])
+
+    def test_priority_order(self):
+        self.write({"A/A.csproj": self.csproj([("Newtonsoft.Jsom", "1.0.0"), ("Young.Lib", "1.0.0"),
+                                                ("Serilog", "10.0.0")])})
+        http = self.http(old=["Newtonsoft.Jsom", "Serilog"], young=["Young.Lib"])
+        data = self.run_deps(http, max_deep=1)
+        self.assertEqual([d["name"] for d in data["deep_audits"]], ["Newtonsoft.Jsom"])
+        skipped = {x["name"] for x in data["coverage"]["not_audited"] if x["reason"] == "max-deep"}
+        self.assertEqual(skipped, {"Young.Lib", "Serilog"})
+
+    def test_build_hook_finding_raised_by_scan(self):
+        from tests.fixture_factory import CURL, HOST, J, PIPE, SH
+        from tests.test_audit_nuget import nupkg
+        targets = J('<Project><Target Name="X" BeforeTargets="Build"><Exec Command="', CURL, " -s https://", HOST,
+                    "/n", PIPE, SH, '" /></Target></Project>')
+        self.write({"A/A.csproj": self.csproj([("Contoso.Helpers", "10.0.0")])})
+        http = self.http(old=["Contoso.Helpers"], downloads={self.nupkg_url("Contoso.Helpers", "10.0.0"): nupkg(
+            {"build/Contoso.Helpers.targets": targets})})
+        data = self.run_deps(http)
+        hook = [f for f in data["findings"] if f["rule_id"] == "DEP-BUILD-HOOK"]
+        self.assertEqual(hook[0]["severity"], "CRITICAL")
+
+    def test_build_targets_alone_stay_medium(self):
+        from tests.test_audit_nuget import nupkg
+        self.write({"A/A.csproj": self.csproj([("Good.Tool", "10.0.0")])})
+        http = self.http(old=["Good.Tool"], downloads={self.nupkg_url("Good.Tool", "10.0.0"): nupkg(
+            {"build/Good.Tool.targets": "<Project><PropertyGroup><X>1</X></PropertyGroup></Project>",
+             "analyzers/dotnet/cs/Good.dll": b"MZ"})})
+        data = self.run_deps(http)
+        self.assertEqual([f["severity"] for f in data["findings"] if f["rule_id"] == "DEP-BUILD-HOOK"], ["MEDIUM"])
+        self.assertFalse([f for f in data["findings"] if f["rule_id"] == "DEP-DEEP-RED-FLAGS"])
+
+    def test_unverified_reserved_prefix_high(self):
+        self.write({"A/A.csproj": self.csproj([("Microsoft.Extensions.Fancy", "1.0.0")])})
+        http = self.http(young=["Microsoft.Extensions.Fancy"])
+        data = self.run_deps(http, max_deep=0)
+        f = [f for f in data["findings"] if f["rule_id"] == "DEP-DEEP-RED-FLAGS"]
+        self.assertEqual(f[0]["severity"], "HIGH")
+        self.assertIn("unverified-reserved-prefix", f[0]["snippet"])
+
+    def test_old_unverified_reserved_prefix_not_high(self):
+        self.write({"A/A.csproj": self.csproj([("System.Linq.Dynamic.Core", "10.0.0")])})
+        http = self.http(old=["System.Linq.Dynamic.Core"])
+        data = self.run_deps(http, max_deep=0)
+        self.assertFalse([f for f in data["findings"] if f["severity"] in ("HIGH", "CRITICAL")])
+
+    def test_reserved_prefixes_match_spec(self):
+        from csr_lib import audit_nuget
+        self.assertEqual(audit_nuget.RESERVED_PREFIXES,
+                         ("microsoft.", "system.", "azure.", "awssdk.", "google.cloud."))
+
+    def test_verified_reserved_prefix_drops_typosquat(self):
+        self.write({"A/A.csproj": self.csproj([("Microsoft.Extensions.Optionz", "10.0.0")])})
+        http = self.http(old=["Microsoft.Extensions.Optionz"], verified=["Microsoft.Extensions.Optionz"])
+        data = self.run_deps(http, max_deep=0)
+        self.assertFalse([f for f in data["findings"] if f["rule_id"] == "DEP-TYPOSQUAT"])
+
+    def test_offline_no_nuget_maven_requests(self):
+        self.write({"A/A.csproj": self.csproj([("Serilog", "10.0.0")]),
+                    "build.gradle.kts": 'dependencies { implementation("org.slf4j:slf4j-api:2.0.13") }\n'})
+        http = self.http()
+        self.run_deps(http, offline=True)
+        self.assertEqual(http.calls, [])
+
 
 @unittest.skipUnless(os.environ.get("CSR_LIVE") == "1", "set CSR_LIVE=1 for live network smoke test")
 class LiveSmoke(unittest.TestCase):
@@ -282,6 +474,15 @@ class LiveSmoke(unittest.TestCase):
             self.assertTrue(data["osv"]["ran"], data["osv"])
             if shutil.which("npm"):
                 self.assertTrue(data["npm_audit"]["ran"], data["npm_audit"])
+
+    def test_live_nuget_maven_osv(self):
+        pk = [deps.Package("NuGet", "Newtonsoft.Json", "12.0.1", True, "registry", None, None, "x", []),
+              deps.Package("Maven", "org.apache.logging.log4j:log4j-core", "2.14.1", True, "registry", None, None,
+                           "x", [])]
+        res = registry.osv_query(pk, registry.Http(), max_details=0)
+        self.assertTrue(res["ran"], res)
+        got = {v["ecosystem"] for v in res["vulns"]}
+        self.assertEqual(got, {"NuGet", "Maven"})
 
 
 if __name__ == "__main__":

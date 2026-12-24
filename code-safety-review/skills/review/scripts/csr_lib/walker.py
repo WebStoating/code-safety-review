@@ -120,14 +120,21 @@ def walk(root: Path, max_bytes: int = DEFAULT_MAX_BYTES) -> Tuple[List[FileEntry
 
 CODE_LIKE_EXT = {".json", ".jsonc", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
                  ".py", ".pth", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".toml", ".yml", ".yaml", ".ini",
-                 ".cfg", ".md", ".mdc", ".xml", ".code-workspace", ".dict", ".npl", ".txt", ".rb", ".pl", ".lock"}
+                 ".cfg", ".md", ".mdc", ".xml", ".code-workspace", ".dict", ".npl", ".txt", ".rb", ".pl", ".lock",
+                 ".csproj", ".fsproj", ".vbproj", ".props", ".targets", ".proj", ".sln", ".slnx", ".nuspec", ".cs",
+                 ".fs", ".vb", ".java", ".kt", ".kts", ".gradle", ".groovy", ".properties"}
 CODE_LIKE_NAMES = {".npmrc", ".yarnrc", ".pnpmrc", ".cursorrules", ".windsurfrules", ".clinerules", "makefile",
-                   "dockerfile", ".gitmodules", ".gitattributes", "config", ".env"}
+                   "dockerfile", ".gitmodules", ".gitattributes", "config", ".env", "gradlew", "mvnw", "gradlew.bat",
+                   "mvnw.cmd", "nuget.config", "global.json", "dotnet-tools.json", "launchsettings.json"}
 AUTORUN_MARKERS = (".vscode/", ".devcontainer", ".claude/", ".codex/", ".cursor/", ".husky/", ".githooks/", ".git/",
-                   ".idea/", ".github/workflows/")
+                   ".idea/", ".github/workflows/", ".mvn/", "gradle/wrapper/", "buildsrc/")
 AUTORUN_NAMES = {"package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", "setup.py", "pyproject.toml", "conftest.py",
                  "__init__.py", "sitecustomize.py", "agents.md", "claude.md", "skill.md", "gemini.md", ".mcp.json",
-                 ".gitmodules", "devcontainer.json"}
+                 ".gitmodules", "devcontainer.json", "directory.build.props", "directory.build.targets",
+                 "directory.packages.props", "nuget.config", "global.json", "settings.gradle", "settings.gradle.kts",
+                 "build.gradle", "build.gradle.kts", "init.gradle", "init.gradle.kts", "gradle.properties", "pom.xml",
+                 "gradlew", "mvnw"}
+PROJECT_EXT = (".csproj", ".fsproj", ".vbproj", ".props", ".targets", ".proj")
 
 
 def _code_like(rel: str) -> bool:
@@ -139,7 +146,8 @@ def _code_like(rel: str) -> bool:
 def _autorun_like(rel: str) -> bool:
     low = "/" + rel.lower()
     name = low.rsplit("/", 1)[-1]
-    return any("/" + m in low for m in AUTORUN_MARKERS) or name in AUTORUN_NAMES or name.endswith(".pth")
+    return any("/" + m in low for m in AUTORUN_MARKERS) or name in AUTORUN_NAMES or name.endswith(".pth") \
+        or name.endswith(PROJECT_EXT)
 
 
 def _symlink(full: str, rel: str, root_real: str, findings: List[Finding], skipped: List[Skipped]) -> None:
