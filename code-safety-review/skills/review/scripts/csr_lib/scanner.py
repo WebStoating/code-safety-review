@@ -15,6 +15,7 @@ RULES: List[str] = [
     "rules_node",
     "rules_python",
     "rules_dotnet",
+    "rules_jvm",
     "rules_injection",
     "rules_git",
 ]
