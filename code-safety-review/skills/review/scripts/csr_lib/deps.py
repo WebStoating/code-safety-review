@@ -579,6 +579,9 @@ def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str
 
 
 def needs_deep_audit(p: Package) -> bool:
-    if "private" in p.flags or p.source == "file":
+    if "private" in p.flags or p.source in ("file", "private"):
         return False
-    return any(f != "private" for f in p.flags)
+    if any(f != "private" for f in p.flags):
+        return True
+    # NuGet/Maven lockfiles carry no install-script marker: every pinned direct dependency is inspected.
+    return p.ecosystem in ("NuGet", "Maven") and p.direct and bool(p.version)
