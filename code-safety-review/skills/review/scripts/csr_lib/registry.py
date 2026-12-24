@@ -36,13 +36,6 @@ class Runner:
                               stdin=subprocess.DEVNULL)
 
 
-def decode_json_body(body: bytes) -> Any:
-    """JSON from a response body; some registries (nuget.org registration) always serve gzip."""
-    if body[:2] == b"\x1f\x8b":
-        body = gzip.decompress(body)
-    return json.loads(body.decode("utf-8"))
-
-
 class Http:
     def _req(self, url: str, data: Optional[bytes] = None, ctype: Optional[str] = None):
         headers = {"User-Agent": UA, "Accept": "application/json"}
@@ -72,6 +65,13 @@ class Http:
                     raise ValueError(f"download exceeds {max_bytes} bytes")
                 fh.write(chunk)
         return dest
+
+
+def decode_json_body(body: bytes) -> Any:
+    """JSON from a response body; some registries (nuget.org registration) always serve gzip."""
+    if body[:2] == b"\x1f\x8b":
+        body = gzip.decompress(body)
+    return json.loads(body.decode("utf-8"))
 
 
 # ------------------------------------------------------------------ npm env ----
