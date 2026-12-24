@@ -168,3 +168,59 @@ DANGEROUS_REASONS = {
 
 def is_dangerous_command(cmd: str) -> bool:
     return any(r in DANGEROUS_REASONS for r in command_risks(cmd))
+
+
+# --- .NET / JVM ----------------------------------------------------------------
+EXEC_DOTNET = re.compile(
+    r"\bProcess\.Start\s*\(|\bnew\s+ProcessStartInfo\b|\bAssembly\.(Load|LoadFrom|LoadFile|UnsafeLoadFrom)\s*\(|"
+    r"\bAppDomain\.\w+\.Load\s*\(|\bCSharpScript\.(Evaluate|Run)\w*\s*\(|\bMarshal\.GetDelegateForFunctionPointer\b|"
+    r"\bVirtualAlloc\b|\bDllImport\s*\(\s*\"kernel32",
+)
+NETWORK_DOTNET = re.compile(
+    r"\bnew\s+(HttpClient|WebClient|TcpClient|UdpClient|ClientWebSocket)\b|\bHttpWebRequest\b|\bWebRequest\.Create\s*\(|"
+    r"\.(GetStringAsync|GetByteArrayAsync|DownloadString|DownloadData|DownloadFile|UploadString|UploadData|PostAsync)\s*\(|"
+    r"\bDns\.GetHost\w*\s*\(|\bnew\s+Socket\s*\(",
+)
+DECODE_DOTNET = re.compile(r"\bConvert\.FromBase64String\s*\(|\bConvert\.FromHexString\s*\(|\bGZipStream\b|"
+                           r"\bDeflateStream\b|\bEncoding\.\w+\.GetString\s*\(\s*Convert\.", I)
+ENV_DUMP_DOTNET = re.compile(r"\bEnvironment\.GetEnvironmentVariables\s*\(\s*\)")
+EXEC_JVM = re.compile(
+    r"\bRuntime\.getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(|\bnew\s+ProcessBuilder\s*\(|\bProcessBuilder\s*\(|"
+    r"\bScriptEngine\w*\b[^\n]{0,80}\.eval\s*\(|\.eval\s*\(|\bdefineClass\s*\(|\bnew\s+URLClassLoader\s*\(|"
+    r"\bGroovyShell\b|\bEval\.me\s*\(|\bevaluate\s*\(|['\"]\s*\.execute\s*\(|\]\s*\.execute\s*\(|"
+    r"\b(project\.)?exec\s*\{|\bproviders\.exec\s*\{|\bjavaexec\s*\{|\bSystem\.load(Library)?\s*\(",
+)
+NETWORK_JVM = re.compile(
+    r"\bnew\s+URL\s*\(|\bURL\s*\(\s*['\"]|\bURI\s*\(\s*['\"]https?:[^)]*\)\s*\.toURL|\.openConnection\s*\(|"
+    r"\.openStream\s*\(|\bHttpClient\.new\w*\s*\(|\bHttpRequest\.newBuilder\b|\bnew\s+Socket\s*\(|"
+    r"\bOkHttpClient\b|\.readText\s*\(\s*\)|['\"]https?://[^'\"]+['\"]\s*\.toURL\(\)\.text|\.toURL\(\)\.text\b",
+)
+DECODE_JVM = re.compile(r"\bBase64\.(getDecoder|getMimeDecoder|getUrlDecoder)\s*\(\s*\)|\bdecodeBase64\b|"
+                        r"\bDatatypeConverter\.parse(Base64Binary|HexBinary)\b|\bGZIPInputStream\b|\bInflater\b")
+ENV_DUMP_JVM = re.compile(r"\bSystem\.getenv\s*\(\s*\)|\bSystem\.getProperties\s*\(\s*\)")
+
+STANDARD_BUILD_TOOLS = frozenset({"npm", "npx", "node", "yarn", "pnpm", "dotnet", "java", "javac", "tsc", "git",
+                                  "msbuild", "echo", "mkdir", "copy", "xcopy", "cp"})
+_SCRIPT_ARG = re.compile(r"\.(js|mjs|cjs|ts|jar|class|dll|ps1|sh|py)['\"]?$", I)
+_CMD_SPLIT = re.compile(r"&&|\|\||[;&|\n]")
+
+
+def is_standard_build_command(cmd: str) -> bool:
+    """True when every segment of the command starts with a well-known build tool and nothing looks risky.
+    `git` only counts for read-only `describe`/`rev-parse`."""
+    if not cmd or not cmd.strip() or command_risks(cmd):
+        return False
+    for seg in _CMD_SPLIT.split(cmd):
+        toks = seg.strip().split()
+        if not toks:
+            continue
+        tool = re.split(r"[/\\]", toks[0].strip("'\""))[-1].lower()
+        if tool.endswith((".exe", ".cmd")):
+            tool = tool[:-4]
+        if tool not in STANDARD_BUILD_TOOLS:
+            return False
+        if tool in ("node", "java", "dotnet") and any(_SCRIPT_ARG.search(t) for t in toks[1:]):
+            return False  # an interpreter running a file shipped in the repo is not a "standard" step
+        if tool == "git" and (len(toks) < 2 or toks[1] not in ("describe", "rev-parse")):
+            return False
+    return True
