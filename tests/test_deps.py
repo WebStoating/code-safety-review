@@ -122,5 +122,104 @@ class DepsTests(unittest.TestCase):
         self.assertIn(("urllib3", "2.2.1"), got)
 
 
+class _RepoMixin:
+    def _repo(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        return root
+
+    def pk(self, root, eco):
+        return {p.name: p for p in collect(root) if p.ecosystem == eco}
+
+
+CSPROJ = '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>{}</ItemGroup></Project>'
+
+
+class NugetInventoryTests(_RepoMixin, unittest.TestCase):
+    def test_lockfile_transitive_exact(self):
+        root = self._repo({"App/packages.lock.json": (
+            '{"version": 1, "dependencies": {"net8.0": {'
+            '"Newtonsoft.Json": {"type": "Direct", "requested": "[13.0.3, )", "resolved": "13.0.3"},'
+            '"System.Memory": {"type": "Transitive", "resolved": "4.5.5"}}}}')})
+        got = self.pk(root, "NuGet")
+        self.assertEqual(got["Newtonsoft.Json"].version, "13.0.3")
+        self.assertTrue(got["Newtonsoft.Json"].direct)
+        self.assertEqual(got["System.Memory"].version, "4.5.5")
+        self.assertFalse(got["System.Memory"].direct)
+        self.assertEqual(got["System.Memory"].source, "registry")
+
+    def test_central_package_management(self):
+        root = self._repo({
+            "Directory.Packages.props": '<Project><ItemGroup><PackageVersion Include="Serilog" Version="3.1.1" />'
+                                        '<PackageVersion Include="Polly" Version="8.4.0" /></ItemGroup></Project>',
+            "A/A.csproj": CSPROJ.format('<PackageReference Include="Serilog" />'
+                                        '<PackageReference Include="Polly" VersionOverride="8.3.0" />')})
+        got = self.pk(root, "NuGet")
+        self.assertEqual(got["Serilog"].version, "3.1.1")
+        self.assertEqual(got["Polly"].version, "8.3.0")
+        self.assertTrue(got["Serilog"].direct)
+
+    def test_floating_version_unpinned(self):
+        root = self._repo({"A/A.csproj": CSPROJ.format('<PackageReference Include="Newtonsoft.Json" Version="13.*" />'
+                                                       '<PackageReference Include="Dapper"><Version>[2.1.35]</Version>'
+                                                       '</PackageReference>')})
+        got = self.pk(root, "NuGet")
+        self.assertIsNone(got["Newtonsoft.Json"].version)
+        self.assertEqual(got["Dapper"].version, "2.1.35")
+
+    def test_exact_version_helper(self):
+        from csr_lib import deps_nuget
+        self.assertEqual(deps_nuget.exact_version("1.2.3"), "1.2.3")
+        self.assertEqual(deps_nuget.exact_version("[1.2.3]"), "1.2.3")
+        self.assertEqual(deps_nuget.exact_version("1.2.3-beta.1"), "1.2.3-beta.1")
+        self.assertIsNone(deps_nuget.exact_version("1.*"))
+        self.assertIsNone(deps_nuget.exact_version("[1.0,2.0)"))
+        self.assertIsNone(deps_nuget.exact_version("$(SerilogVersion)"))
+
+    def test_packages_config_and_tools(self):
+        root = self._repo({
+            "Old/packages.config": '<packages><package id="log4net" version="2.0.15" targetFramework="net48" /></packages>',
+            ".config/dotnet-tools.json": '{"version": 1, "isRoot": true, "tools": {"dotnet-ef": {"version": "8.0.6", '
+                                         '"commands": ["dotnet-ef"]}}}'})
+        got = self.pk(root, "NuGet")
+        self.assertEqual(got["log4net"].version, "2.0.15")
+        self.assertEqual(got["dotnet-ef"].version, "8.0.6")
+
+    def test_private_when_cleared(self):
+        root = self._repo({
+            "nuget.config": '<configuration><packageSources><clear /><add key="corp" '
+                            'value="https://feed.example.invalid/v3/index.json" /></packageSources></configuration>',
+            "A/A.csproj": CSPROJ.format('<PackageReference Include="Contoso.Core" Version="1.0.0" />'
+                                        '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />')})
+        got = self.pk(root, "NuGet")
+        self.assertEqual({p.source for p in got.values()}, {"private"})
+
+    def test_source_mapping(self):
+        root = self._repo({
+            "nuget.config": '<configuration><packageSources><clear />'
+                            '<add key="nuget.org" value="https://api.nuget.org/v3/index.json" />'
+                            '<add key="corp" value="https://feed.example.invalid/v3/index.json" /></packageSources>'
+                            '<packageSourceMapping><packageSource key="nuget.org"><package pattern="*" /></packageSource>'
+                            '<packageSource key="corp"><package pattern="Contoso.*" /></packageSource>'
+                            '</packageSourceMapping></configuration>',
+            "A/A.csproj": CSPROJ.format('<PackageReference Include="Contoso.Lib" Version="1.0.0" />'
+                                        '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />')})
+        got = self.pk(root, "NuGet")
+        self.assertEqual(got["Contoso.Lib"].source, "private")
+        self.assertEqual(got["Newtonsoft.Json"].source, "registry")
+
+    def test_lockfile_and_csproj_merge_case_insensitive(self):
+        root = self._repo({
+            "A/A.csproj": CSPROJ.format('<PackageReference Include="newtonsoft.json" Version="13.0.3" />'),
+            "A/packages.lock.json": '{"version": 1, "dependencies": {"net8.0": {"Newtonsoft.Json": '
+                                    '{"type": "Direct", "requested": "[13.0.3, )", "resolved": "13.0.3"}}}}'})
+        self.assertEqual(len([p for p in collect(root) if p.ecosystem == "NuGet"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

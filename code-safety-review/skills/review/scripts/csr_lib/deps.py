@@ -331,6 +331,14 @@ def _parse_py_lock(fe: FileEntry) -> List[dict]:
 
 # ------------------------------------------------------------------ collect ----
 
+def _key_name(p: "Package") -> str:
+    if p.ecosystem == "PyPI":
+        return pep503(p.name)
+    if p.ecosystem == "NuGet":
+        return p.name.lower()  # NuGet ids are case-insensitive
+    return p.name
+
+
 def collect(root: Path, files: List[FileEntry]) -> List[Package]:
     by_rel = {f.rel: f for f in files}
     scope_regs, default_reg = _npmrc_registries(files)
@@ -339,7 +347,7 @@ def collect(root: Path, files: List[FileEntry]) -> List[Package]:
     direct_py: Set[str] = set()
 
     def add(p: Package) -> None:
-        key = (p.ecosystem, p.name if p.ecosystem == "npm" else pep503(p.name), p.version)
+        key = (p.ecosystem, _key_name(p), p.version)
         cur = pkgs.get(key)
         if cur is None:
             pkgs[key] = p
@@ -415,6 +423,8 @@ def collect(root: Path, files: List[FileEntry]) -> List[Package]:
             continue  # an unpinned spec superseded by a locked/pinned version
         src = e.get("source") or ("private" if private else "registry")
         add(Package("PyPI", e["name"], e.get("version"), n in direct_py, src, e.get("resolved"), None, manifest))
+    from . import deps_nuget
+    deps_nuget.collect(files, add)
     return sorted(pkgs.values(), key=lambda p: (p.ecosystem, p.name.lower(), p.version or ""))
 
 
