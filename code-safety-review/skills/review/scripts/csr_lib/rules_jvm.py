@@ -233,8 +233,23 @@ def _check_remote_apply(fe: FileEntry, out: List[Finding]) -> None:
         return
 
 
+def _blank(m: "re.Match") -> str:
+    return re.sub(r"[^\n]", " ", m.group(0))
+
+
+def _xml_repo_text(text: str) -> str:
+    """Only the repository/pluginRepository/mirror elements of a POM or settings.xml, other text blanked (line
+    numbers kept): project, license, SCM and distributionManagement URLs are never downloaded from."""
+    text = re.sub(r"<distributionManagement\b.*?</distributionManagement>", _blank, text, flags=re.S | re.I)
+    keep = [(m.start(), m.end()) for m in
+            re.finditer(r"<(repository|pluginRepository|mirror)\b.*?</\1>", text, flags=re.S | re.I)]
+    return "".join(c if c == "\n" or any(a <= i < b for a, b in keep) else " " for i, c in enumerate(text))
+
+
 def _repo_findings(fe: FileEntry, out: List[Finding], rule: str) -> None:
     text = fe.text or ""
+    if fe.rel.lower().endswith(".xml"):
+        text = _xml_repo_text(text)
     for m in re.finditer(r"""(?:\burl\s*(?:=\s*)?(?:uri\s*\(\s*)?|maven\s*\(\s*(?:url\s*=\s*)?|<url>\s*)['"]?([a-z][\w+.-]*:[^'"\s<)]+)""",
                          text, re.I):
         url = m.group(1)

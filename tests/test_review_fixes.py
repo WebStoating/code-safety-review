@@ -78,6 +78,23 @@ class MsbuildPropertyPathTests(_Repo):
         self.assertTrue([x for x in f if x.rule_id == "DOTNET-ANALYZER-LOCAL" and x.severity == Severity.HIGH])
 
 
+class MavenRepoUrlScopeTests(_Repo):
+    POM = ("<project><modelVersion>4.0.0</modelVersion><groupId>org.x</groupId><artifactId>a</artifactId>"
+           "<version>1</version><url>http://www.example.org</url><licenses><license>"
+           "<url>http://www.opensource.org/licenses/mit-license.php</url></license></licenses>"
+           "<scm><url>http://github.com/x/a</url></scm><distributionManagement><repository><id>d</id>"
+           "<url>http://deploy.example.org/repo</url></repository></distributionManagement>{x}</project>")
+
+    def test_project_license_scm_and_deploy_urls_ignored(self):
+        f = self.scan({"pom.xml": self.POM.format(x="")})
+        self.assertFalse([x for x in f if x.rule_id == "JVM-MAVEN-REPO"])
+
+    def test_http_repository_still_high(self):
+        x = "<repositories><repository><id>r</id><url>http://repo.example.org/m2</url></repository></repositories>"
+        f = self.scan({"pom.xml": self.POM.format(x=x)})
+        self.assertEqual([y.severity for y in f if y.rule_id == "JVM-MAVEN-REPO"], [Severity.HIGH])
+
+
 class LegacyMavenGroupTests(unittest.TestCase):
     def test_legacy_square_groups_not_typosquats(self):
         pop = (ASSETS / "popular-maven.txt").read_text().split()
