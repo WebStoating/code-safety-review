@@ -2,6 +2,7 @@
 metadata, tarball download + safe extraction + static scan. Nothing downloaded is ever executed."""
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -35,6 +36,13 @@ class Runner:
                               stdin=subprocess.DEVNULL)
 
 
+def decode_json_body(body: bytes) -> Any:
+    """JSON from a response body; some registries (nuget.org registration) always serve gzip."""
+    if body[:2] == b"\x1f\x8b":
+        body = gzip.decompress(body)
+    return json.loads(body.decode("utf-8"))
+
+
 class Http:
     def _req(self, url: str, data: Optional[bytes] = None, ctype: Optional[str] = None):
         headers = {"User-Agent": UA, "Accept": "application/json"}
@@ -44,7 +52,7 @@ class Http:
 
     def get_json(self, url: str, timeout: int = 30) -> Any:
         with urllib.request.urlopen(self._req(url), timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            return decode_json_body(r.read())
 
     def post_json(self, url: str, body: Any, timeout: int = 30) -> Any:
         req = self._req(url, json.dumps(body).encode(), "application/json")
