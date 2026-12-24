@@ -308,5 +308,46 @@ class MavenInventoryTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(self.pk(root, "Maven")["com.corp:core"].source, "private")
 
 
+class JvmDotnetTyposquatTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pop_nuget = deps.load_list(ASSETS / "popular-nuget.txt")
+        cls.pop_maven = deps.load_list(ASSETS / "popular-maven.txt")
+
+    def flags(self, eco, name, source="registry"):
+        p = deps.Package(eco, name, "1.0.0", True, source, None, None, "x", [])
+        deps.flag_packages([p], set(), set(), set(), popular_nuget=self.pop_nuget, popular_maven=self.pop_maven)
+        return p.flags
+
+    def test_lists_loaded(self):
+        self.assertGreaterEqual(len(self.pop_nuget), 400)
+        self.assertGreaterEqual(len(self.pop_maven), 400)
+        self.assertIn("Newtonsoft.Json", self.pop_nuget)
+        self.assertIn("com.fasterxml.jackson.core:jackson-databind", self.pop_maven)
+
+    def test_nuget_typosquat(self):
+        self.assertIn("typosquat:Newtonsoft.Json", self.flags("NuGet", "Newtonsoft.Jsom"))
+        self.assertIn("typosquat:Newtonsoft.Json", self.flags("NuGet", "Newtonsoft.Jsonn"))
+        self.assertEqual(self.flags("NuGet", "Newtonsoft.Json"), [])
+        self.assertEqual(self.flags("NuGet", "newtonsoft.json"), [])
+
+    def test_maven_group_lookalike(self):
+        self.assertIn("typosquat:com.fasterxml.jackson.core",
+                      self.flags("Maven", "com.fasterxmI.jackson.core:jackson-databind"))
+        self.assertTrue([f for f in self.flags("Maven", "org.s1f4j:slf4j-api") if f.startswith("typosquat:")])
+
+    def test_maven_popular_and_siblings_not_flagged(self):
+        self.assertEqual(self.flags("Maven", "com.fasterxml.jackson.core:jackson-databind"), [])
+        self.assertEqual(self.flags("Maven", "io.netty:netty-codec-http2"), [])
+        self.assertEqual(self.flags("Maven", "org.jetbrains.kotlin:kotlin-stdlib-js"), [])
+
+    def test_maven_helper(self):
+        self.assertIsNone(deps.maven_typosquat_of("com.corp.internal:thing", self.pop_maven))
+        self.assertIsNone(deps.maven_typosquat_of("not-a-coordinate", self.pop_maven))
+
+    def test_private_never_flagged(self):
+        self.assertNotIn("typosquat:Newtonsoft.Json", self.flags("NuGet", "Newtonsoft.Jsom", source="private"))
+
+
 if __name__ == "__main__":
     unittest.main()

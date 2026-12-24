@@ -529,8 +529,32 @@ def _allowlisted(name: str, allow: Set[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, a) for a in allow)
 
 
-def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str], popular_pypi: Set[str]) -> None:
+def maven_typosquat_of(coord: str, popular: Iterable[str]) -> Optional[str]:
+    """Popular groupId that `coord`'s groupId imitates, or None. Only the groupId is compared: Maven Central
+    publishes under a groupId only for its verified owner, so lookalike *groups* are the typosquat vector."""
+    if ":" not in coord:
+        return None
+    group = coord.split(":", 1)[0]
+    groups = {p.split(":", 1)[0] for p in popular if ":" in p}
+    if group in groups or len(group) < 7:
+        return None
+    g = group.lower()
+    for pg in sorted(groups):
+        pl = pg.lower()
+        if len(pl) < 7:
+            continue
+        if g == pl or _glyph(g) == _glyph(pl) or _within1(g, pl) or (len(g) >= 12 and _dist_le2(g, pl)):
+            if g.startswith(pl + ".") or pl.startswith(g + "."):
+                continue
+            return pg
+    return None
+
+
+def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str], popular_pypi: Set[str],
+                  popular_nuget: Iterable[str] = frozenset(), popular_maven: Iterable[str] = frozenset()) -> None:
     pypi_norm = {pep503(p) for p in popular_pypi}
+    nuget_map = {p.lower(): p for p in popular_nuget}
+    maven_pop = set(popular_maven)
     for p in pkgs:
         flags = []
         if p.source == "private":
@@ -540,9 +564,15 @@ def flag_packages(pkgs: List[Package], allowlist: Set[str], popular_npm: Set[str
         if p.has_install_script and p.ecosystem == "npm" and not _allowlisted(p.name, allowlist):
             flags.append("install-script")
         if p.source != "private":
-            pop = popular_npm if p.ecosystem == "npm" else pypi_norm
-            nm = p.name if p.ecosystem == "npm" else pep503(p.name)
-            t = typosquat_of(nm, pop)
+            if p.ecosystem == "NuGet":
+                t = typosquat_of(p.name.lower(), set(nuget_map)) if nuget_map else None
+                t = nuget_map.get(t, t) if t else None
+            elif p.ecosystem == "Maven":
+                t = maven_typosquat_of(p.name, maven_pop) if maven_pop else None
+            else:
+                pop = popular_npm if p.ecosystem == "npm" else pypi_norm
+                nm = p.name if p.ecosystem == "npm" else pep503(p.name)
+                t = typosquat_of(nm, pop)
             if t:
                 flags.append(f"typosquat:{t}")
         p.flags = flags

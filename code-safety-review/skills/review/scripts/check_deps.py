@@ -56,7 +56,8 @@ def run(root: Path, scratch: Path, offline: bool = False, max_deep: int = 25, ma
     allow = deps.load_list(ASSETS / "install-script-allowlist.txt")
     pop_npm = deps.load_list(ASSETS / "popular-npm.txt")
     pop_pypi = deps.load_list(ASSETS / "popular-pypi.txt")
-    deps.flag_packages(pkgs, allow, pop_npm, pop_pypi)
+    deps.flag_packages(pkgs, allow, pop_npm, pop_pypi, deps.load_list(ASSETS / "popular-nuget.txt"),
+                       deps.load_list(ASSETS / "popular-maven.txt"))
 
     coverage: Dict[str, Any] = {"not_audited": [], "notes": []}
     findings: List[dict] = []
