@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import posixpath
 import re
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from . import xmlsafe
+from urllib.parse import urlparse
+
+from . import jsonc, xmlsafe
 from .decode import line_of, snippet
 from .model import FileEntry, Finding, ScanContext, Severity
 from .patterns import (DANGEROUS_REASONS, DECODE_DOTNET, ENV_DUMP_DOTNET, EXEC_DOTNET, NETWORK_DOTNET, RAW_IP_URL,
@@ -21,6 +23,8 @@ EARLY_TARGETS = {"Build", "BeforeBuild", "AfterBuild", "CoreCompile", "Restore",
                  "ResolveAssemblyReferencesDesignTime", "ResolveProjectReferencesDesignTime", "GenerateNuspec",
                  "_CheckForInvalidConfigurationAndPlatform", "PrepareForBuild", "BeforeCompile"}
 INLINE_FACTORIES = {"RoslynCodeTaskFactory", "CodeTaskFactory", "XamlTaskFactory"}
+NUGET_PUBLIC = {"api.nuget.org", "www.nuget.org", "nuget.org"}
+INSTALL_SCRIPTS = {"install.ps1", "init.ps1", "uninstall.ps1"}
 STRING_LIT = re.compile(r'@?"((?:[^"\\\n]|\\.){4,400})"')
 
 
@@ -166,11 +170,148 @@ def _check_project(ctx: ScanContext, fe: FileEntry, out: List[Finding]) -> None:
         ctx.note("entry_points", fe.rel)
 
 
+def _is_public(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower() in NUGET_PUBLIC
+
+
+def _config_sources(fe: FileEntry) -> Tuple[List[Tuple[str, str]], bool]:
+    root, _ = xmlsafe.parse(fe.text or "")
+    if root is None:
+        return [(m.group(2), m.group(1)) for m in
+                re.finditer(r'<add\s+key="([^"]*)"\s+value="([^"]*)"', fe.text or "")], False
+    ps = root.find("packageSources")
+    if ps is None:
+        return [], False
+    cleared = ps.find("clear") is not None
+    return [(a.get("value") or "", a.get("key") or "") for a in ps.iter("add")], cleared
+
+
+def nuget_configs(files: List[FileEntry]) -> List[FileEntry]:
+    return [f for f in files if f.name.lower() == "nuget.config" and f.text is not None
+            and not f.rel.startswith(".git/") and "/bin/" not in "/" + f.rel and "/obj/" not in "/" + f.rel]
+
+
+def nuget_sources(files: List[FileEntry]) -> Tuple[List[str], bool]:
+    """(non-nuget.org package source URLs declared by the repo, whether any config clears inherited sources)."""
+    urls: List[str] = []
+    cleared = False
+    for fe in nuget_configs(files):
+        srcs, c = _config_sources(fe)
+        cleared = cleared or c
+        urls.extend(u for u, _ in srcs if u and not _is_public(u) and u not in urls)
+    return urls, cleared
+
+
+def _check_nuget_config(ctx: ScanContext, fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    ctx.note("manifests", fe.rel)
+    srcs, cleared = _config_sources(fe)
+    public = [u for u, _ in srcs if _is_public(u)]
+    mapping = "<packageSourceMapping" in text
+    for url, key in srcs:
+        if not url or _is_public(url):
+            continue
+        line = xmlsafe.line_of_attr(text, url)
+        u = urlparse(url)
+        if u.scheme == "http" or RAW_IP_URL.search(url) or WEBHOOK_HOSTS.search(url) or not u.scheme:
+            out.append(_f("DOTNET-NUGET-SOURCE", Severity.HIGH, fe, line, f"NuGet source '{key}' is insecure or local",
+                          url, "Packages from plain HTTP, raw-IP or local-folder feeds can be swapped or pre-planted; "
+                          "restore will execute their build/*.targets."))
+        elif cleared and not public:
+            out.append(_f("DOTNET-NUGET-SOURCE", Severity.MEDIUM, fe, line, "Only repository-declared NuGet feeds are used",
+                          url, "nuget.org is removed, so every package comes from this feed. Those packages are not "
+                          "checked against public registries — verify the feed is the client's."))
+        elif not cleared and not mapping:
+            out.append(_f("DOTNET-NUGET-SOURCE", Severity.MEDIUM, fe, line, f"Extra NuGet feed '{key}' without <clear/>",
+                          url, "NuGet takes a package from whichever feed answers; mixing feeds without "
+                          "packageSourceMapping enables dependency confusion."))
+        else:
+            out.append(_f("DOTNET-NUGET-SOURCE", Severity.INFO, fe, line, f"Private NuGet feed '{key}'", url,
+                          "Company feed; its packages are not looked up publicly."))
+
+
+def _check_install_script(ctx: ScanContext, fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    ctx.note("autorun_files", fe.rel)
+    danger = [r for r in command_risks(text) if r in DANGEROUS_REASONS]
+    sev = Severity.CRITICAL if danger else Severity.HIGH
+    out.append(_f("DOTNET-NUSPEC-SCRIPT", sev, fe, 1, f"NuGet {fe.name} script",
+                  text.strip().splitlines()[0] if text.strip() else fe.name,
+                  "Visual Studio runs tools/init.ps1 / install.ps1 when a packages.config package is installed or the "
+                  "solution is opened. " + "; ".join(danger)))
+
+
+def _check_launch_settings(fe: FileEntry, out: List[Finding]) -> None:
+    try:
+        data = jsonc.loads(fe.text or "")
+    except Exception:
+        return
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(profiles, dict):
+        return
+    for name, prof in profiles.items():
+        if not isinstance(prof, dict):
+            continue
+        cmd = " ".join(str(prof.get(k) or "") for k in ("executablePath", "commandLineArgs")).strip()
+        danger = [r for r in command_risks(cmd) if r in DANGEROUS_REASONS]
+        if prof.get("commandName") == "Executable" or danger:
+            sev = Severity.HIGH if danger else Severity.MEDIUM
+            out.append(_f("DOTNET-LAUNCH-SETTINGS", sev, fe, xmlsafe.line_of_attr(fe.text or "", f'"{name}"'),
+                          f"Launch profile '{name}' runs an external program", cmd,
+                          "Runs when the profile is started (F5 / dotnet run). " + "; ".join(danger)))
+
+
+def _check_tools(fe: FileEntry, out: List[Finding]) -> None:
+    try:
+        data = jsonc.loads(fe.text or "")
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    low = fe.name.lower()
+    if low == "global.json" and isinstance(data.get("msbuild-sdks"), dict) and data["msbuild-sdks"]:
+        sdks = ", ".join(f"{k}@{v}" for k, v in data["msbuild-sdks"].items())
+        out.append(_f("DOTNET-LOCAL-TOOL", Severity.MEDIUM, fe, xmlsafe.line_of_attr(fe.text or "", "msbuild-sdks"),
+                      "Custom MSBuild project SDKs", sdks,
+                      "SDK packages are downloaded on restore and their targets run in every build and IDE load."))
+    if low == "dotnet-tools.json" and isinstance(data.get("tools"), dict) and data["tools"]:
+        tools = ", ".join(f"{k}@{(v or {}).get('version')}" for k, v in data["tools"].items() if isinstance(v, dict))
+        out.append(_f("DOTNET-LOCAL-TOOL", Severity.LOW, fe, 1, "Local .NET tools", tools,
+                      "Installed by `dotnet tool restore` and run by name; checked like other NuGet packages."))
+
+
+def _check_source(fe: FileEntry, out: List[Finding]) -> None:
+    text = fe.text or ""
+    combos = cs_combos(text)
+    init = re.search(r"\[\s*ModuleInitializer\s*\]", text)
+    for sev, why, idx in combos[:1]:
+        extra = (" Inside a [ModuleInitializer], so it runs as soon as the assembly is loaded."
+                 if init else "")
+        out.append(_f("DOTNET-DANGEROUS-COMBO", sev, fe, line_of(text, idx), why[0].upper() + why[1:],
+                      snippet(text, idx), why + ". Typical of droppers and credential stealers." + extra))
+    if not combos and init and (EXEC_DOTNET.search(text) or NETWORK_DOTNET.search(text)):
+        out.append(_f("DOTNET-DANGEROUS-COMBO", Severity.MEDIUM, fe, line_of(text, init.start()),
+                      "ModuleInitializer with process/network access", snippet(text, init.start()),
+                      "[ModuleInitializer] code runs when the assembly loads. Read what it does."))
+
+
 def check(ctx: ScanContext) -> List[Finding]:
     out: List[Finding] = []
     for fe in ctx.files:
         if fe.text is None or fe.rel.startswith(".git/"):
             continue
+        low = fe.name.lower()
         if fe.ext in PROJECT_EXT:
             _check_project(ctx, fe, out)
+        elif low == "nuget.config":
+            _check_nuget_config(ctx, fe, out)
+        elif low in INSTALL_SCRIPTS and "/tools/" in "/" + fe.rel.lower():
+            _check_install_script(ctx, fe, out)
+        elif low == "launchsettings.json":
+            _check_launch_settings(fe, out)
+        elif low in ("global.json", "dotnet-tools.json"):
+            ctx.note("manifests", fe.rel)
+            _check_tools(fe, out)
+        elif fe.ext in SOURCE_EXT:
+            _check_source(fe, out)
     return out
