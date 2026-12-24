@@ -1,6 +1,6 @@
 """.NET: MSBuild project/props/targets (run on build *and* on IDE design-time builds), NuGet configuration,
 packages.config-era install scripts, launch profiles, local tools and C# droppers. Files are parsed as XML/JSON,
-never built or restored. See references/attack-patterns.md §4."""
+never built or restored. See references/attack-patterns.md §5."""
 from __future__ import annotations
 
 import posixpath

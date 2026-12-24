@@ -34,6 +34,14 @@ references a missing file), or it is unusual for the project's stated purpose.
 | `requirements.txt --index-url https://pypi.company…` | Single private index. | `--extra-index-url` (dependency confusion) combined with unknown/unpinned internal names. |
 | `conftest.py` | Fixtures and hooks. | Module-level network, exec or credential access (runs whenever pytest runs). |
 | `AGENTS.md` / `CLAUDE.md` | Build/test commands and style rules for contributors. | Addresses reviewers/scanners, claims approval, hides text, asks to keep things from the user, or asks to read/send secrets. |
+| `<Exec Command="npm install" />` before `Build` (ASP.NET SPA templates) | Runs only `npm`/`node` on the project's own frontend. | Runs a repo script you have not read, PowerShell with `-enc`, or downloads something. |
+| `Nerdbank.GitVersioning`, `GitVersion`, `MinVer` targets | Package targets that read git history for a version number. | A lookalike package id, or targets added directly to the repo that call out to the network. |
+| Roslyn analyzers (`StyleCop.Analyzers`, `Microsoft.CodeAnalysis.*`) | Published packages referenced with `PackageReference`. | A DLL shipped in the repo and loaded via `<Analyzer Include>`, or a source generator project with process/network code. |
+| `exec {}` / `providers.exec` in Gradle | Inside a task action, running `git describe` or `npm`. | Top-level (configuration phase) code, or anything that downloads, decodes or pipes to a shell — a sync runs it. |
+| Spotless, ktlint, detekt, Android Gradle Plugin | Applied from `plugins {}` with a published version. | Plugin id that is a near-miss of a popular one, or comes from an HTTP/raw-IP repository. |
+| `exec-maven-plugin` / `frontend-maven-plugin` | Builds the frontend with `npm` in a normal phase. | Bound to `validate`/`initialize` and runs `bash -c` with a download, or a repo script. |
+| Lombok, MapStruct, Dagger processors | Published dependencies on the annotation-processor path. | A processor defined in the repo whose source loads classes from decoded bytes or contacts hosts. |
+| `gradle-wrapper.jar` with an unknown checksum | Matches the official jar for the declared Gradle version (newer than the shipped checksum list). | `distributionUrl` not on `services.gradle.org`, or `gradlew` was edited to download something. |
 | Git hooks in `.git/hooks/` | Never expected in a folder handed to you. | Always report; if they execute network/shell commands, MALICIOUS. |
 
 ## Downgrading a HIGH/CRITICAL finding

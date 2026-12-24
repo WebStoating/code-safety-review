@@ -1,6 +1,6 @@
 """JVM (Java/Kotlin): Gradle scripts and buildSrc (executed by an IDE sync on project open), Gradle/Maven wrappers,
 repositories, JVM agents, Maven plugins/extensions, Ant, annotation processors and Java/Kotlin droppers.
-Nothing is built; scripts are scanned as text. See references/attack-patterns.md §5."""
+Nothing is built; scripts are scanned as text. See references/attack-patterns.md §6."""
 from __future__ import annotations
 
 import re

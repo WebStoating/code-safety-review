@@ -12,8 +12,14 @@ What it catches:
 - `.npmrc`/`.yarnrc` overrides of `git=`/`script-shell=` (these work even with `--ignore-scripts`).
 - Payloads hidden in fonts, images, and `.dict`/`.npl` files, plus unexpected binaries.
 - Python `setup.py` cmdclass, `.pth` files, `conftest.py`, in-tree build backends, and `--extra-index-url`.
+- .NET: MSBuild `Exec` and inline tasks, `Directory.Build.props/.targets`, task DLLs and analyzers shipped in the repo,
+  `nuget.config` feeds, `tools/init.ps1`, launch profiles, custom MSBuild SDKs, and C# droppers.
+- Java/Kotlin: Gradle code that runs on IDE sync (settings/build scripts, `buildSrc`, included builds), tampered
+  Gradle/Maven wrappers, insecure repositories, `-javaagent` flags, Maven exec/antrun plugins and extensions,
+  annotation processors, and Java/Kotlin droppers.
 - Obfuscation: base64/hex/`fromCharCode`/`_0x`, decoded for you.
-- Typosquats, non-registry and unknown install-script dependencies, `npm audit`, and OSV.dev (`MAL-` records).
+- Typosquats, non-registry and unknown install-script dependencies, `npm audit`, and OSV.dev (`MAL-` records) for npm,
+  PyPI, NuGet and Maven packages.
 - Deep audit of flagged packages from their published tarball. The skill never installs them.
 - Git config/hook abuse (`core.fsmonitor`, `hooksPath`, filters, `ext::` submodules) and backdated commits.
 - Prompt injection in `SKILL.md`/`CLAUDE.md`/`AGENTS.md`/`.cursorrules`/…: override phrases, hidden
