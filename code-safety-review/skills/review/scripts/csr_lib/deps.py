@@ -425,6 +425,8 @@ def collect(root: Path, files: List[FileEntry]) -> List[Package]:
         add(Package("PyPI", e["name"], e.get("version"), n in direct_py, src, e.get("resolved"), None, manifest))
     from . import deps_nuget
     deps_nuget.collect(files, add)
+    from . import deps_maven
+    deps_maven.collect(files, add)
     return sorted(pkgs.values(), key=lambda p: (p.ecosystem, p.name.lower(), p.version or ""))
 
 

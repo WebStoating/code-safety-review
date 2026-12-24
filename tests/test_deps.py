@@ -221,5 +221,92 @@ class NugetInventoryTests(_RepoMixin, unittest.TestCase):
         self.assertEqual(len([p for p in collect(root) if p.ecosystem == "NuGet"]), 1)
 
 
+POM = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+       '<groupId>com.x</groupId><artifactId>{a}</artifactId><version>1.0</version>{parent}'
+       '<properties>{props}</properties><dependencies>{deps}</dependencies>{build}</project>')
+
+
+def dep(g, a, v):
+    return f"<dependency><groupId>{g}</groupId><artifactId>{a}</artifactId><version>{v}</version></dependency>"
+
+
+class MavenInventoryTests(_RepoMixin, unittest.TestCase):
+    def test_pom_properties_resolved(self):
+        root = self._repo({"pom.xml": POM.format(a="app", parent="", props="<jackson.version>2.17.1</jackson.version>",
+                                                 deps=dep("com.fasterxml.jackson.core", "jackson-databind",
+                                                          "${jackson.version}"), build="")})
+        got = self.pk(root, "Maven")
+        self.assertEqual(got["com.fasterxml.jackson.core:jackson-databind"].version, "2.17.1")
+        self.assertTrue(got["com.fasterxml.jackson.core:jackson-databind"].direct)
+
+    def test_unresolved_property_is_none(self):
+        root = self._repo({"pom.xml": POM.format(a="app", parent="", props="",
+                                                 deps=dep("org.x", "lib", "${revision}"), build="")})
+        got = self.pk(root, "Maven")
+        self.assertIsNone(got["org.x:lib"].version)
+        self.assertFalse([p for p in collect(root) if p.version and "${" in p.version])
+
+    def test_resolve_props_helper(self):
+        from csr_lib import deps_maven
+        self.assertEqual(deps_maven.resolve_props("${a}", {"a": "${b}", "b": "1.0"}), "1.0")
+        self.assertIsNone(deps_maven.resolve_props("${a}", {"a": "${a}"}))
+        self.assertIsNone(deps_maven.resolve_props("${missing}", {}))
+
+    def test_parent_pom_in_repo(self):
+        root = self._repo({
+            "pom.xml": POM.format(a="parent", parent="", props="<guava.version>33.2.1-jre</guava.version>", deps="",
+                                  build=""),
+            "child/pom.xml": POM.format(a="child", parent="<parent><groupId>com.x</groupId><artifactId>parent</artifactId>"
+                                        "<version>1.0</version></parent>", props="",
+                                        deps=dep("com.google.guava", "guava", "${guava.version}"), build="")})
+        self.assertEqual(self.pk(root, "Maven")["com.google.guava:guava"].version, "33.2.1-jre")
+
+    def test_plugins_default_group(self):
+        root = self._repo({"pom.xml": POM.format(a="app", parent="", props="", deps="", build=(
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version>"
+            "</plugin></plugins></build>"))})
+        self.assertEqual(self.pk(root, "Maven")["org.apache.maven.plugins:maven-compiler-plugin"].version, "3.13.0")
+
+    def test_version_catalog(self):
+        root = self._repo({"gradle/libs.versions.toml": (
+            '[versions]\nkotlin = "2.0.0"\nokhttp = "4.12.0"\n\n[libraries]\n'
+            'okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }\n'
+            'junit = { group = "org.junit.jupiter", name = "junit-jupiter", version = "5.10.2" }\n\n'
+            '[plugins]\nkotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }\n')})
+        got = self.pk(root, "Maven")
+        self.assertEqual(got["com.squareup.okhttp3:okhttp"].version, "4.12.0")
+        self.assertEqual(got["org.junit.jupiter:junit-jupiter"].version, "5.10.2")
+        self.assertEqual(got["org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin"].version, "2.0.0")
+
+    def test_gradle_literals_kts_and_groovy(self):
+        root = self._repo({
+            "app/build.gradle.kts": ('plugins { id("org.springframework.boot") version "3.3.0" }\n'
+                                     'dependencies {\n  implementation("org.slf4j:slf4j-api:2.0.13")\n'
+                                     '  implementation("x.y:z:1.+")\n}\n'),
+            "lib/build.gradle": ("dependencies {\n  implementation 'com.google.guava:guava:33.2.1-jre'\n"
+                                 "  testImplementation group: 'junit', name: 'junit', version: '4.13.2'\n}\n")})
+        got = self.pk(root, "Maven")
+        self.assertEqual(got["org.slf4j:slf4j-api"].version, "2.0.13")
+        self.assertIsNone(got["x.y:z"].version)
+        self.assertEqual(got["com.google.guava:guava"].version, "33.2.1-jre")
+        self.assertEqual(got["junit:junit"].version, "4.13.2")
+        self.assertEqual(got["org.springframework.boot:org.springframework.boot.gradle.plugin"].version, "3.3.0")
+
+    def test_gradle_lockfile_transitive(self):
+        root = self._repo({"gradle.lockfile": ("# lockfile\ncom.google.guava:failureaccess:1.0.2=compileClasspath\n"
+                                               "org.slf4j:slf4j-api:2.0.13=compileClasspath,runtimeClasspath\n"
+                                               "empty=annotationProcessor\n"),
+                           "build.gradle.kts": 'dependencies { implementation("org.slf4j:slf4j-api:2.0.13") }\n'})
+        got = self.pk(root, "Maven")
+        self.assertFalse(got["com.google.guava:failureaccess"].direct)
+        self.assertTrue(got["org.slf4j:slf4j-api"].direct)
+        self.assertNotIn("empty", got)
+
+    def test_only_private_repo_marks_private(self):
+        root = self._repo({"build.gradle.kts": ('repositories { maven { url = uri("https://nexus.corp.example.invalid/m2") } }\n'
+                                                'dependencies { implementation("com.corp:core:1.0.0") }\n')})
+        self.assertEqual(self.pk(root, "Maven")["com.corp:core"].source, "private")
+
+
 if __name__ == "__main__":
     unittest.main()
